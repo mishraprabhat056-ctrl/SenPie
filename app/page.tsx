@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   BarChart3,
@@ -20,7 +20,11 @@ import {
   Download,
   ArrowUp,
   ArrowDown,
+  RotateCcw,
+  Presentation,
+  Image as ImageIcon,
 } from "lucide-react";
+import PptxGenJS from "pptxgenjs";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -34,16 +38,24 @@ import {
 import { DynamicVisualizer } from "@/components/charts/dynamic-visualizer";
 import { ChartConfig, ChartType, ChatMessage } from "@/types/dashboard";
 
-const API_URL = "http://localhost:8000";
+const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+
+const VIVID_HEX = ["8B5CF6", "10B981", "F59E0B", "06B6D4", "F43F5E", "6366F1"];
 
 type Kpi = { label: string; value: string; delta?: string };
 type DbInfo = {
   connected: boolean;
-  name: string | null;
+  name?: string | null;
+  database?: string | null;
   table_count: number;
   row_count: number;
   error?: string;
 };
+type ConnectionConfig = {
+  dbUrl: string;
+  groqApiKey: string;
+};
+type ActiveView = "canvas" | "sources";
 
 const formatCount = (n: number) =>
   n >= 1_000_000
@@ -77,6 +89,46 @@ const formatCell = (value: unknown, numeric: boolean) => {
   }
   return String(value);
 };
+
+async function svgToColorfulPngDataUrl(svg: SVGSVGElement, scale = 3): Promise<string> {
+  const rect = svg.getBoundingClientRect();
+  const width = Math.max(1, Math.round(rect.width || Number(svg.getAttribute("width")) || 900));
+  const height = Math.max(1, Math.round(rect.height || Number(svg.getAttribute("height")) || 460));
+
+  const cloned = svg.cloneNode(true) as SVGSVGElement;
+  cloned.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  cloned.setAttribute("width", String(width));
+  cloned.setAttribute("height", String(height));
+
+  const serialized = new XMLSerializer().serializeToString(cloned);
+  const svgBlob = new Blob([serialized], { type: "image/svg+xml;charset=utf-8" });
+  const url = URL.createObjectURL(svgBlob);
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = reject;
+      image.src = url;
+    });
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width * scale;
+    canvas.height = height * scale;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas context unavailable");
+
+    // Crisp dark presentation canvas background so vivid Recharts colors pop
+    ctx.fillStyle = "#09090b";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.scale(scale, scale);
+    ctx.drawImage(img, 0, 0, width, height);
+
+    return canvas.toDataURL("image/png");
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
 
 function ResultTable({ data }: { data: TableData }) {
   const [sort, setSort] = useState<{ key: string; dir: "asc" | "desc" } | null>(null);
@@ -187,35 +239,67 @@ const WELCOME_MESSAGE: ChatMessage = {
   id: "welcome-1",
   role: "assistant",
   content:
-    "Welcome to SenPie, your personal data analyst. Switch chart types above the canvas anytime, or toggle Deep Research mode below for multi-step root-cause analysis.",
+    "Welcome to SenPie, your personal data analyst. Switch chart types above the canvas anytime, export native charts to PowerPoint, or toggle Deep Research mode below.",
   timestamp: "Just now",
 };
 
 export default function SenPieDashboard() {
-  // ---- State (all hooks live INSIDE the component, before the return) ----
+  const [activeView, setActiveView] = useState<ActiveView>("canvas");
+  const [connConfig, setConnConfig] = useState<ConnectionConfig>({
+    dbUrl: "",
+    groqApiKey: "",
+  });
+  const [draftDbUrl, setDraftDbUrl] = useState("");
+  const [draftGroqKey, setDraftGroqKey] = useState("");
+  const [sourceFeedback, setSourceFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [testingConn, setTestingConn] = useState(false);
+
   const [inputQuery, setInputQuery] = useState("");
   const [deepResearch, setDeepResearch] = useState(false);
   const [selectedChartType, setSelectedChartType] = useState<ChartType>("bar");
   const [vizMode, setVizMode] = useState<VizMode>("auto");
   const [chartConfig, setChartConfig] = useState<ChartConfig | null>(null);
+  const [latestSummary, setLatestSummary] = useState<string>("");
   const [dbInfo, setDbInfo] = useState<DbInfo | null>(null);
   const [kpis, setKpis] = useState<Kpi[]>([]);
   const [kpisLoading, setKpisLoading] = useState(true);
   const [tableData, setTableData] = useState<TableData | null>(null);
   const [canvasTab, setCanvasTab] = useState<CanvasTab>("charts");
   const [messages, setMessages] = useState<ChatMessage[]>([WELCOME_MESSAGE]);
+  const [exportingPptx, setExportingPptx] = useState(false);
 
-  // ---- Load the real database info + headline metrics ----
-  useEffect(() => {
-    const loadOverview = async () => {
+  const chartBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const loadOverview = useCallback(
+    async (override?: ConnectionConfig) => {
+      const active = override ?? connConfig;
+      setKpisLoading(true);
       try {
-        const res = await fetch(`${API_URL}/api/db-info`);
-        setDbInfo(await res.json());
+        const params = new URLSearchParams();
+        if (active.dbUrl.trim()) params.set("db_url", active.dbUrl.trim());
+        const qs = params.toString() ? `?${params.toString()}` : "";
+        const res = await fetch(`${API_URL}/api/db-info${qs}`);
+        const raw = await res.json();
+        setDbInfo({
+          connected: Boolean(raw.connected),
+          name: raw.name ?? raw.database ?? null,
+          table_count: Number(raw.table_count ?? 0),
+          row_count: Number(raw.row_count ?? 0),
+          error: raw.error ?? raw.detail,
+        });
       } catch {
         setDbInfo({ connected: false, name: null, table_count: 0, row_count: 0 });
       }
+
       try {
-        const res = await fetch(`${API_URL}/api/kpis`);
+        const params = new URLSearchParams();
+        if (active.dbUrl.trim()) params.set("db_url", active.dbUrl.trim());
+        if (active.groqApiKey.trim()) params.set("groq_api_key", active.groqApiKey.trim());
+        const qs = params.toString() ? `?${params.toString()}` : "";
+        const res = await fetch(`${API_URL}/api/kpis${qs}`);
         const data = await res.json();
         setKpis(data.kpis ?? []);
       } catch {
@@ -223,9 +307,233 @@ export default function SenPieDashboard() {
       } finally {
         setKpisLoading(false);
       }
-    };
+    },
+    [connConfig]
+  );
+
+  useEffect(() => {
     loadOverview();
-  }, []);
+  }, [loadOverview]);
+
+  const handleSaveDataSources = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSourceFeedback(null);
+    const trimmedDb = draftDbUrl.trim();
+    const trimmedKey = draftGroqKey.trim();
+
+    if (
+      trimmedDb &&
+      !trimmedDb.startsWith("postgresql://") &&
+      !trimmedDb.startsWith("postgres://")
+    ) {
+      setSourceFeedback({
+        ok: false,
+        message: "Connection string must start with postgresql:// or postgres://",
+      });
+      return;
+    }
+
+    setTestingConn(true);
+    try {
+      const params = new URLSearchParams();
+      if (trimmedDb) params.set("db_url", trimmedDb);
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      const res = await fetch(`${API_URL}/api/db-info${qs}`);
+      const data = await res.json();
+
+      if (!res.ok || !data.connected) {
+        setSourceFeedback({
+          ok: false,
+          message: data.detail || data.error || "Could not connect to that PostgreSQL URL.",
+        });
+        return;
+      }
+
+      const nextCfg = { dbUrl: trimmedDb, groqApiKey: trimmedKey };
+      setConnConfig(nextCfg);
+      setSourceFeedback({
+        ok: true,
+        message: `Connected to ${data.database || data.name || "PostgreSQL"} (${data.table_count ?? 0} tables).`,
+      });
+      await loadOverview(nextCfg);
+    } catch {
+      setSourceFeedback({
+        ok: false,
+        message: "Could not reach backend on http://localhost:8000.",
+      });
+    } finally {
+      setTestingConn(false);
+    }
+  };
+
+  const handleResetSources = async () => {
+    setDraftDbUrl("");
+    setDraftGroqKey("");
+    const empty = { dbUrl: "", groqApiKey: "" };
+    setConnConfig(empty);
+    setSourceFeedback({ ok: true, message: "Reset to backend/.env defaults." });
+    await loadOverview(empty);
+  };
+
+  const findMainSvg = (): SVGSVGElement | null => {
+    if (!chartBoxRef.current) return null;
+    const svgs = Array.from(chartBoxRef.current.querySelectorAll("svg"));
+    if (!svgs.length) return null;
+    return svgs.reduce((best, cur) =>
+      cur.clientWidth * cur.clientHeight > best.clientWidth * best.clientHeight ? cur : best
+    );
+  };
+
+  const handleDownloadPng = async () => {
+    const svg = findMainSvg();
+    if (!svg) return;
+    const dataUrl = await svgToColorfulPngDataUrl(svg, 3);
+    const link = document.createElement("a");
+    link.href = dataUrl;
+    link.download = `${(chartConfig?.title || "senpie-chart")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")}.png`;
+    link.click();
+  };
+
+  const handleExportNativePptx = async () => {
+  if (!chartConfig && !tableData) return;
+  setExportingPptx(true);
+  try {
+    const pptx = new PptxGenJS();
+    pptx.layout = "LAYOUT_WIDE";
+
+    const slide = pptx.addSlide();
+    slide.background = { color: "09090B" };
+
+    const title =
+      canvasTab === "table"
+        ? tableData?.title || "SenPie Query Result"
+        : chartConfig?.title || "SenPie Visualization";
+    const subtitle =
+      canvasTab === "table"
+        ? `${tableData?.total_rows ?? 0} rows`
+        : chartConfig?.description || "";
+
+    slide.addText(title, {
+      x: 0.6,
+      y: 0.35,
+      w: 12.1,
+      h: 0.45,
+      fontSize: 22,
+      bold: true,
+      color: "F4F4F5",
+    });
+
+    if (subtitle) {
+      slide.addText(subtitle, {
+        x: 0.6,
+        y: 0.82,
+        w: 12.1,
+        h: 0.3,
+        fontSize: 12,
+        color: "A1A1AA",
+      });
+    }
+
+    if (canvasTab === "charts" && chartConfig && chartConfig.data.length > 0) {
+      const xKey = chartConfig.xAxisKey;
+      const fallbackKey =
+        Object.keys(chartConfig.data[0]).find((k) => k !== xKey) || "value";
+      const seriesCols =
+        chartConfig.dataKeys.length > 0
+          ? chartConfig.dataKeys
+          : [{ key: fallbackKey, label: "Value", color: "#8b5cf6" }];
+
+      const labels = chartConfig.data.map((row) => String(row[xKey] ?? ""));
+      const chartSeries = seriesCols.map((dk) => ({
+        name: dk.label || dk.key,
+        labels,
+        values: chartConfig.data.map((row) => {
+          const num = Number(row[dk.key]);
+          return Number.isFinite(num) ? num : 0;
+        }),
+      }));
+
+      const pptxChartType =
+        selectedChartType === "line"
+          ? pptx.ChartType.line
+          : selectedChartType === "area"
+          ? pptx.ChartType.area
+          : selectedChartType === "pie"
+          ? pptx.ChartType.pie
+          : pptx.ChartType.bar;
+
+      const colors = seriesCols.map(
+        (dk, i) =>
+          (dk.color || "").replace("#", "") || VIVID_HEX[i % VIVID_HEX.length]
+      );
+
+      slide.addChart(pptxChartType, chartSeries, {
+        x: 0.6,
+        y: 1.25,
+        w: latestSummary ? 8.1 : 12.1,
+        h: 4.6,
+        chartColors: colors,
+        showLegend: seriesCols.length > 1 || selectedChartType === "pie",
+        legendPos: "b",
+        legendColor: "E4E4E7",
+        showValue: true,
+        dataLabelColor: "F4F4F5",
+        dataLabelFontSize: 9,
+        catAxisLineShow: true,
+        valAxisLineShow: true,
+        catAxisLabelColor: "E4E4E7",
+        valAxisLabelColor: "E4E4E7",
+        catAxisLabelFontSize: 10,
+        valAxisLabelFontSize: 10,
+      });
+
+      if (latestSummary) {
+        slide.addText("Key Insights", {
+          x: 8.95,
+          y: 1.25,
+          w: 3.75,
+          h: 0.35,
+          fontSize: 14,
+          bold: true,
+          color: "818CF8",
+        });
+        slide.addText(latestSummary, {
+          x: 8.95,
+          y: 1.68,
+          w: 3.75,
+          h: 4.15,
+          fontSize: 11,
+          color: "E4E4E7",
+          valign: "top",
+        });
+      }
+    } else if (tableData && tableData.columns.length > 0) {
+      const headers = tableData.columns.map((c) => c.label);
+      const body = tableData.rows
+        .slice(0, 15)
+        .map((r) =>
+          tableData.columns.map((c) => formatCell(r[c.key], c.numeric))
+        );
+      slide.addTable([headers, ...body], {
+        x: 0.6,
+        y: 1.25,
+        w: 12.1,
+        fontSize: 10,
+        color: "E4E4E7",
+        fill: { color: "18181B" },
+        border: { pt: 0.5, color: "27272A" },
+      });
+    }
+
+    const fileSlug =
+      title.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "senpie-chart";
+    await pptx.writeFile({ fileName: `${fileSlug}.pptx` });
+  } finally {
+    setExportingPptx(false);
+  }
+};
 
   const shownKpis: Kpi[] = kpis.length
     ? kpis
@@ -234,7 +542,6 @@ export default function SenPieDashboard() {
         value: "—",
       }));
 
-  // ---- Send message to the live FastAPI backend ----
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!inputQuery.trim()) return;
@@ -261,6 +568,8 @@ export default function SenPieDashboard() {
           query: userQuery,
           deep_research: isDeep,
           visualization: vizMode,
+          db_url: connConfig.dbUrl.trim() || null,
+          groq_api_key: connConfig.groqApiKey.trim() || null,
         }),
       });
 
@@ -280,15 +589,14 @@ export default function SenPieDashboard() {
       };
 
       setMessages((prev) => [...prev, aiReply]);
+      if (data.answer) setLatestSummary(data.answer);
 
-      // Show the result as a chart, a table, or just text, as the backend decided
       if (data.table || data.chart) {
         setChartConfig((data.chart as ChartConfig) ?? null);
         setTableData((data.table as TableData) ?? null);
         setCanvasTab(data.display === "chart" ? "charts" : "table");
       }
 
-      // Keep the dropdown and canvas in sync with the chart type actually drawn
       const serverType = CHART_OPTIONS.find((o) => o.type === data.chart?.type)?.type;
       if (serverType) {
         setSelectedChartType(serverType);
@@ -307,7 +615,6 @@ export default function SenPieDashboard() {
     }
   };
 
-  // ---- Render ----
   return (
     <div className="flex h-screen w-full overflow-hidden bg-zinc-950 text-zinc-100 font-sans">
       {/* 1. LEFT SIDEBAR */}
@@ -327,17 +634,32 @@ export default function SenPieDashboard() {
               Workspace
             </p>
             <Button
-              variant="secondary"
-              className="w-full justify-start gap-2.5 bg-zinc-800/70 text-zinc-100 hover:bg-zinc-800"
+              variant={activeView === "canvas" ? "secondary" : "ghost"}
+              onClick={() => setActiveView("canvas")}
+              className={`w-full justify-start gap-2.5 ${
+                activeView === "canvas"
+                  ? "bg-zinc-800/70 text-zinc-100 hover:bg-zinc-800"
+                  : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/40"
+              }`}
             >
               <LayoutDashboard className="h-4 w-4 text-indigo-400" />
               Active Canvas
             </Button>
             <Button
-              variant="ghost"
-              className="w-full justify-start gap-2.5 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/40"
+              variant={activeView === "sources" ? "secondary" : "ghost"}
+              onClick={() => {
+                setDraftDbUrl(connConfig.dbUrl);
+                setDraftGroqKey(connConfig.groqApiKey);
+                setSourceFeedback(null);
+                setActiveView("sources");
+              }}
+              className={`w-full justify-start gap-2.5 ${
+                activeView === "sources"
+                  ? "bg-zinc-800/70 text-zinc-100 hover:bg-zinc-800"
+                  : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/40"
+              }`}
             >
-              <Database className="h-4 w-4" />
+              <Database className="h-4 w-4 text-indigo-400" />
               Data Sources
             </Button>
           </div>
@@ -357,7 +679,7 @@ export default function SenPieDashboard() {
               </Badge>
             </div>
             <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-2.5 text-xs">
-              <p className="font-medium text-zinc-200">
+              <p className="font-medium text-zinc-200 truncate">
                 {dbInfo?.connected ? dbInfo.name : "No database connected"}
               </p>
               <p className="text-zinc-500 mt-0.5 font-mono text-[11px]">
@@ -365,6 +687,11 @@ export default function SenPieDashboard() {
                   ? `${dbInfo.table_count} tables • ${formatCount(dbInfo.row_count)} rows`
                   : dbInfo?.error ?? "Check DATABASE_URL in backend/.env"}
               </p>
+              {(connConfig.dbUrl || connConfig.groqApiKey) && (
+                <p className="text-indigo-400 mt-1 text-[10px] font-mono">
+                  Custom session config active
+                </p>
+              )}
             </div>
           </div>
         </div>
@@ -373,9 +700,11 @@ export default function SenPieDashboard() {
           <Button
             variant="outline"
             onClick={() => {
+              setActiveView("canvas");
               setMessages([WELCOME_MESSAGE]);
               setChartConfig(null);
               setTableData(null);
+              setLatestSummary("");
               setCanvasTab("charts");
             }}
             className="w-full justify-start gap-2 border-zinc-800 bg-zinc-900/50 text-zinc-300 hover:bg-zinc-800 hover:text-white"
@@ -386,12 +715,12 @@ export default function SenPieDashboard() {
         </div>
       </aside>
 
-      {/* 2. CENTER PANEL: Visualization Canvas */}
+      {/* 2. CENTER PANEL */}
       <main className="flex-1 flex flex-col min-w-0 bg-zinc-950 overflow-y-auto">
         <header className="flex h-14 items-center justify-between border-b border-zinc-800/80 px-6">
           <div className="flex items-center gap-3">
             <h1 className="text-sm font-medium text-zinc-100">
-              Analytics Overview
+              {activeView === "sources" ? "Data Sources & API Keys" : "Analytics Overview"}
             </h1>
             <Badge
               variant="secondary"
@@ -401,125 +730,225 @@ export default function SenPieDashboard() {
             </Badge>
           </div>
 
-          <Tabs
-            value={canvasTab}
-            onValueChange={(v) => setCanvasTab(v as CanvasTab)}
-            className="w-auto"
-          >
-            <TabsList className="bg-zinc-900 border border-zinc-800 h-8">
-              <TabsTrigger value="charts" className="text-xs gap-1.5 h-6">
-                <TrendingUp className="h-3.5 w-3.5" />
-                Charts
-              </TabsTrigger>
-              <TabsTrigger value="table" className="text-xs gap-1.5 h-6">
-                <TableIcon className="h-3.5 w-3.5" />
-                Data Grid
-              </TabsTrigger>
-            </TabsList>
-          </Tabs>
+          {activeView === "canvas" ? (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDownloadPng}
+                disabled={!chartConfig || canvasTab !== "charts"}
+                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:text-white disabled:opacity-40 disabled:pointer-events-none transition-colors"
+              >
+                <ImageIcon className="h-3.5 w-3.5" />
+                PNG
+              </button>
+              <button
+                type="button"
+                onClick={handleExportNativePptx}
+                disabled={(!chartConfig && !tableData) || exportingPptx}
+                className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/40 bg-indigo-600/20 px-2.5 py-1 text-xs font-medium text-indigo-200 hover:bg-indigo-600/30 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+              >
+                <Presentation className="h-3.5 w-3.5" />
+                {exportingPptx ? "Exporting..." : "Native PPTX"}
+              </button>
+              <Tabs
+                value={canvasTab}
+                onValueChange={(v) => setCanvasTab(v as CanvasTab)}
+                className="w-auto"
+              >
+                <TabsList className="bg-zinc-900 border border-zinc-800 h-8">
+                  <TabsTrigger value="charts" className="text-xs gap-1.5 h-6">
+                    <TrendingUp className="h-3.5 w-3.5" />
+                    Charts
+                  </TabsTrigger>
+                  <TabsTrigger value="table" className="text-xs gap-1.5 h-6">
+                    <TableIcon className="h-3.5 w-3.5" />
+                    Data Grid
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
+            </div>
+          ) : (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setActiveView("canvas")}
+              className="text-xs text-zinc-400 hover:text-white"
+            >
+              Back to Canvas
+            </Button>
+          )}
         </header>
 
         <ScrollArea className="flex-1 p-6">
-          <div className="max-w-5xl mx-auto space-y-6">
-            {/* Top KPI Row */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              {shownKpis.map((kpi, i) => (
-                <div
-                  key={`${kpi.label}-${i}`}
-                  className="rounded-xl border border-zinc-800/90 bg-zinc-900/40 p-4"
-                >
-                  <p className="text-xs text-zinc-400">{kpi.label}</p>
-                  <div className="mt-2 flex items-baseline justify-between gap-2">
-                    <span className="text-2xl font-semibold tracking-tight font-mono text-zinc-100">
-                      {kpi.value}
-                    </span>
-                    {kpi.delta && (
-                      <span className="text-xs font-medium text-emerald-400">
-                        {kpi.delta}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            {/* Interactive Chart Card with Visualization Type Selector */}
-            <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/30 p-6">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-zinc-800/70">
-                <div>
-                  <h2 className="text-sm font-semibold text-zinc-100">
-                    {canvasTab === "table"
-                      ? tableData?.title ?? "Query Result"
-                      : chartConfig?.title ?? "Visualization"}
-                  </h2>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    {canvasTab === "table" && tableData
-                      ? `${tableData.total_rows} rows${tableData.capped ? " (capped)" : ""}`
-                      : chartConfig?.description ??
-                        "Ask a question in the chat and your chart will appear here."}
-                  </p>
-                </div>
-
-                {/* Interactive Visualization Selector Pill Bar */}
-                {canvasTab === "charts" && (
-                <div className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-1 gap-1 self-start">
-                  {CHART_OPTIONS.map((option) => {
-                    const isActive = selectedChartType === option.type;
-                    return (
-                      <Tooltip key={option.type}>
-                        <TooltipTrigger asChild>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedChartType(option.type);
-                              setVizMode(option.type);
-                            }}
-                            className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-all ${
-                              isActive
-                                ? "bg-indigo-600 text-white shadow-sm"
-                                : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900"
-                            }`}
-                          >
-                            {option.icon}
-                            <span className="hidden lg:inline">{option.label}</span>
-                          </button>
-                        </TooltipTrigger>
-                        <TooltipContent side="bottom" className="text-xs">
-                          Switch to {option.label} View
-                        </TooltipContent>
-                      </Tooltip>
-                    );
-                  })}
-                </div>
-                )}
+          {activeView === "sources" ? (
+            <div className="max-w-2xl mx-auto rounded-xl border border-zinc-800/90 bg-zinc-900/40 p-6 space-y-5">
+              <div>
+                <h2 className="text-base font-semibold text-zinc-100">
+                  Connect Custom PostgreSQL & Groq Key
+                </h2>
+                <p className="text-xs text-zinc-400 mt-1">
+                  Leave either field blank to fall back to{" "}
+                  <code className="text-zinc-300">backend/.env</code>.
+                </p>
               </div>
 
-              {/* Dynamic Visualization Output */}
-              <div className="pt-6">
-                {canvasTab === "table" && tableData ? (
-                  <ResultTable data={tableData} />
-                ) : chartConfig ? (
-                  <DynamicVisualizer
-                    config={chartConfig}
-                    activeType={selectedChartType}
+              <form onSubmit={handleSaveDataSources} className="space-y-4">
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-zinc-300">
+                    PostgreSQL Connection URL
+                  </label>
+                  <input
+                    type="text"
+                    value={draftDbUrl}
+                    onChange={(e) => setDraftDbUrl(e.target.value)}
+                    placeholder="postgresql://user:password@host:5432/database"
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:border-indigo-500 focus:outline-none"
                   />
-                ) : (
-                  <div className="flex h-72 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-800 text-center">
-                    <Sparkles className="h-5 w-5 text-indigo-400" />
-                    <p className="text-xs text-zinc-400">
-                      {tableData
-                        ? "This result reads better as a table. Open the Data Grid tab to see it."
-                        : "No visualization yet. Ask SenPie Maestro a question about your data."}
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-zinc-300">
+                    Groq API Key
+                  </label>
+                  <input
+                    type="password"
+                    value={draftGroqKey}
+                    onChange={(e) => setDraftGroqKey(e.target.value)}
+                    placeholder="gsk_..."
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+
+                {sourceFeedback && (
+                  <div
+                    className={`rounded-lg border px-3 py-2 text-xs ${
+                      sourceFeedback.ok
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                        : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                    }`}
+                  >
+                    {sourceFeedback.message}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-3 pt-1">
+                  <Button
+                    type="submit"
+                    disabled={testingConn}
+                    className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs"
+                  >
+                    {testingConn ? "Connecting..." : "Test & Apply"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={handleResetSources}
+                    className="border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800 text-xs gap-1.5"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Reset to .env
+                  </Button>
+                </div>
+              </form>
+            </div>
+          ) : (
+            <div className="max-w-5xl mx-auto space-y-6">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                {shownKpis.map((kpi, i) => (
+                  <div
+                    key={`${kpi.label}-${i}`}
+                    className="rounded-xl border border-zinc-800/90 bg-zinc-900/40 p-4"
+                  >
+                    <p className="text-xs text-zinc-400">{kpi.label}</p>
+                    <div className="mt-2 flex items-baseline justify-between gap-2">
+                      <span className="text-2xl font-semibold tracking-tight font-mono text-zinc-100">
+                        {kpi.value}
+                      </span>
+                      {kpi.delta && (
+                        <span className="text-xs font-medium text-emerald-400">
+                          {kpi.delta}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/30 p-6">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-zinc-800/70">
+                  <div>
+                    <h2 className="text-sm font-semibold text-zinc-100">
+                      {canvasTab === "table"
+                        ? tableData?.title ?? "Query Result"
+                        : chartConfig?.title ?? "Visualization"}
+                    </h2>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      {canvasTab === "table" && tableData
+                        ? `${tableData.total_rows} rows${tableData.capped ? " (capped)" : ""}`
+                        : chartConfig?.description ??
+                          "Ask a question in the chat and your chart will appear here."}
                     </p>
                   </div>
-                )}
+
+                  {canvasTab === "charts" && (
+                    <div className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-1 gap-1 self-start">
+                      {CHART_OPTIONS.map((option) => {
+                        const isActive = selectedChartType === option.type;
+                        return (
+                          <Tooltip key={option.type}>
+                            <TooltipTrigger asChild>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedChartType(option.type);
+                                  setVizMode(option.type);
+                                }}
+                                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-all ${
+                                  isActive
+                                    ? "bg-indigo-600 text-white shadow-sm"
+                                    : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900"
+                                }`}
+                              >
+                                {option.icon}
+                                <span className="hidden lg:inline">{option.label}</span>
+                              </button>
+                            </TooltipTrigger>
+                            <TooltipContent side="bottom" className="text-xs">
+                              Switch to {option.label} View
+                            </TooltipContent>
+                          </Tooltip>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div ref={chartBoxRef} className="pt-6">
+                  {canvasTab === "table" && tableData ? (
+                    <ResultTable data={tableData} />
+                  ) : chartConfig ? (
+                    <DynamicVisualizer
+                      config={chartConfig}
+                      activeType={selectedChartType}
+                    />
+                  ) : (
+                    <div className="flex h-72 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-800 text-center">
+                      <Sparkles className="h-5 w-5 text-indigo-400" />
+                      <p className="text-xs text-zinc-400">
+                        {tableData
+                          ? "This result reads better as a table. Open the Data Grid tab to see it."
+                          : "No visualization yet. Ask SenPie Maestro a question about your data."}
+                      </p>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
+          )}
         </ScrollArea>
       </main>
 
-      {/* 3. RIGHT PANEL: AI Copilot with Deep Research Toggle */}
+      {/* 3. RIGHT PANEL: AI Copilot */}
       <section className="w-full md:w-96 h-full flex flex-col border-l border-zinc-800/80 bg-zinc-900/30">
         <div className="flex h-14 items-center justify-between px-4 border-b border-zinc-800/80">
           <div className="flex items-center gap-2">
@@ -539,7 +968,6 @@ export default function SenPieDashboard() {
           )}
         </div>
 
-        {/* Message Feed */}
         <div className="flex-1 overflow-y-auto p-4 space-y-4 min-h-0">
           <div className="space-y-4">
             {messages.map((msg) => (
@@ -558,7 +986,6 @@ export default function SenPieDashboard() {
                   </div>
                 )}
 
-                {/* Multi-step Deep Research Trace */}
                 {msg.researchSteps && msg.researchSteps.length > 0 && (
                   <div className="mb-3 space-y-1.5 rounded-lg border border-amber-500/20 bg-zinc-950/80 p-2.5">
                     <p className="text-[10px] font-semibold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
@@ -585,9 +1012,7 @@ export default function SenPieDashboard() {
           </div>
         </div>
 
-        {/* Prompt Input & Deep Research Action Bar */}
         <div className="p-4 border-t border-zinc-800/80 bg-zinc-950/70 space-y-2.5">
-          {/* Interactive Mode Controls */}
           <div className="flex items-center justify-between">
             <Tooltip>
               <TooltipTrigger asChild>
