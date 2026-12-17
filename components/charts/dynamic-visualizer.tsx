@@ -12,6 +12,7 @@ import {
   PieChart,
   Pie,
   Cell,
+  Label,
   XAxis,
   YAxis,
   CartesianGrid,
@@ -42,6 +43,8 @@ const TOOLTIP_STYLE = {
 
 // Only show a "$" when the column is clearly money
 const MONEY_PATTERN = /price|revenue|cost|amount|sales|income|fee|spend|salary|profit|usd|\$/i;
+// Averages and rates should not be summed into a "Total"
+const AVERAGE_PATTERN = /avg|average|mean|median|rate|ratio|pct|percent/i;
 
 const trimZero = (text: string) => text.replace(/\.0$/, "");
 
@@ -80,6 +83,28 @@ function TruncatedTick({ x, y, payload, rotate }: any) {
         {text}
       </text>
     </g>
+  );
+}
+
+// Percentage printed inside a pie slice (skipped for slices under 6%)
+function renderPercentLabel({ cx, cy, midAngle, innerRadius, outerRadius, percent }: any) {
+  if (percent < 0.06) return null;
+  const RAD = Math.PI / 180;
+  const radius = innerRadius + (outerRadius - innerRadius) * 0.6;
+  const x = cx + radius * Math.cos(-midAngle * RAD);
+  const y = cy + radius * Math.sin(-midAngle * RAD);
+  return (
+    <text
+      x={x}
+      y={y}
+      fill="#ffffff"
+      textAnchor="middle"
+      dominantBaseline="central"
+      fontSize={11}
+      fontWeight={600}
+    >
+      {`${Math.round(percent * 100)}%`}
+    </text>
   );
 }
 
@@ -253,24 +278,154 @@ export function DynamicVisualizer({
     );
   }
 
+  // ---- Dumbbell (compares two metrics per category) ----
+  if (activeType === "dumbbell") {
+    if (dataKeys.length < 2) {
+      return (
+        <div className="flex h-[320px] w-full flex-col items-center justify-center gap-1 text-center">
+          <p className="text-xs text-zinc-300">A dumbbell chart compares two metrics.</p>
+          <p className="max-w-sm text-[11px] text-zinc-500">
+            This result has only one numeric column. Ask for two, for example &quot;average vs.
+            maximum price by neighbourhood&quot;.
+          </p>
+        </div>
+      );
+    }
+
+    const a = dataKeys[0];
+    const b = dataKeys[1];
+    const colorA = colorFor(a, 0);
+    const colorB = colorFor(b, 1);
+    const moneyBoth = isMoney(a) && isMoney(b);
+
+    const values = data.flatMap((row) => [Number(row[a.key]) || 0, Number(row[b.key]) || 0]);
+    let lo = Math.min(...values);
+    const hi = Math.max(...values);
+    if (lo > 0 && lo < hi * 0.3) lo = 0; // keep a zero baseline when the values are far apart
+    const pad = (hi - lo) * 0.08 || 1;
+    const min = lo === 0 ? 0 : lo - pad;
+    const max = hi + pad;
+    const pos = (v: number) => ((v - min) / (max - min)) * 100;
+    const ticks = Array.from({ length: 5 }, (_, i) => min + ((max - min) * i) / 4);
+
+    return (
+      <div className="w-full">
+        <div className="mb-3 flex items-center justify-end gap-4 text-[11px] text-zinc-300">
+          {[
+            { dk: a, color: colorA },
+            { dk: b, color: colorB },
+          ].map(({ dk, color }) => (
+            <span key={dk.key} className="inline-flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: color }} />
+              {dk.label}
+            </span>
+          ))}
+        </div>
+
+        <div className="max-h-[340px] overflow-y-auto pr-1">
+          {data.map((row, idx) => {
+            const va = Number(row[a.key]) || 0;
+            const vb = Number(row[b.key]) || 0;
+            const aIsLow = va <= vb;
+            const lowV = aIsLow ? va : vb;
+            const highV = aIsLow ? vb : va;
+            const lowColor = aIsLow ? colorA : colorB;
+            const highColor = aIsLow ? colorB : colorA;
+            const label = String(row[xAxisKey]);
+            return (
+              <div
+                key={idx}
+                className="grid items-center gap-3"
+                style={{ gridTemplateColumns: "140px 1fr" }}
+                title={`${label} • ${a.label}: ${formatNumber(va, { money: isMoney(a) })} • ${b.label}: ${formatNumber(vb, { money: isMoney(b) })}`}
+              >
+                <div className="truncate px-1 text-xs font-medium text-zinc-200">{label}</div>
+                <div className="relative h-9">
+                  {ticks.map((t, i) => (
+                    <span
+                      key={i}
+                      className="absolute inset-y-0 w-px bg-zinc-800/70"
+                      style={{ left: `${pos(t)}%` }}
+                    />
+                  ))}
+                  <span
+                    className="absolute top-1/2 h-[3px] -translate-y-1/2 rounded-full"
+                    style={{
+                      left: `${pos(lowV)}%`,
+                      width: `${Math.max(pos(highV) - pos(lowV), 0.4)}%`,
+                      background: `linear-gradient(to right, ${lowColor}, ${highColor})`,
+                    }}
+                  />
+                  <span
+                    className="absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-zinc-950"
+                    style={{ left: `${pos(lowV)}%`, backgroundColor: lowColor }}
+                  />
+                  <span
+                    className="absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-zinc-950"
+                    style={{ left: `${pos(highV)}%`, backgroundColor: highColor }}
+                  />
+                  <span
+                    className="absolute top-1/2 -translate-y-1/2 whitespace-nowrap font-mono text-[10px] text-zinc-400"
+                    style={{ right: `calc(${100 - pos(lowV)}% + 12px)` }}
+                  >
+                    {formatNumber(lowV, { money: isMoney(aIsLow ? a : b), compact: true })}
+                  </span>
+                  <span
+                    className="absolute top-1/2 -translate-y-1/2 whitespace-nowrap font-mono text-[10px] text-zinc-400"
+                    style={{ left: `calc(${pos(highV)}% + 12px)` }}
+                  >
+                    {formatNumber(highV, { money: isMoney(aIsLow ? b : a), compact: true })}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="grid gap-3" style={{ gridTemplateColumns: "140px 1fr" }}>
+          <span />
+          <div className="relative mt-1 h-5">
+            {ticks.map((t, i) => (
+              <span
+                key={i}
+                className="absolute -translate-x-1/2 text-[10px] text-zinc-500"
+                style={{ left: `${pos(t)}%` }}
+              >
+                {formatNumber(t, { money: moneyBoth, compact: true })}
+              </span>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // ---- Pie / Donut ----
-  if (activeType === "pie") {
+  if (activeType === "pie" || activeType === "donut") {
+    const isDonut = activeType === "donut";
     const primary = dataKeys[0];
     const primaryMoney = isMoney(primary);
+    const total = data.reduce((sum, row) => sum + (Number(row[primary.key]) || 0), 0);
+    const additive = !AVERAGE_PATTERN.test(`${primary.key} ${primary.label}`);
+
     return (
-      <div className="h-[320px] w-full flex flex-col items-center justify-center pt-6">
+      <div className="h-[340px] w-full pt-2">
         <ResponsiveContainer width="100%" height="100%">
           <PieChart>
             <Tooltip
-              formatter={(value: any, _name: any, item: any) => [
-                formatNumber(Number(value), { money: primaryMoney }),
-                item?.payload?.[xAxisKey] || primary.label,
-              ]}
+              formatter={(value: any, _name: any, item: any) => {
+                const v = Number(value);
+                const pct = total > 0 ? ` (${((v / total) * 100).toFixed(1)}%)` : "";
+                return [
+                  `${formatNumber(v, { money: primaryMoney })}${pct}`,
+                  item?.payload?.[xAxisKey] || primary.label,
+                ];
+              }}
               contentStyle={TOOLTIP_STYLE}
             />
             <Legend
               verticalAlign="bottom"
-              height={36}
+              wrapperStyle={{ fontSize: "12px", paddingTop: "8px" }}
               formatter={(value, entry: any) => {
                 const name = entry?.payload?.payload?.[xAxisKey];
                 return (
@@ -285,12 +440,14 @@ export function DynamicVisualizer({
               dataKey={primary.key}
               nameKey={xAxisKey}
               cx="50%"
-              cy="48%"
-              innerRadius={65}
-              outerRadius={95}
-              paddingAngle={data.length > 1 ? 4 : 0}
+              cy="45%"
+              innerRadius={isDonut ? 68 : 0}
+              outerRadius={isDonut ? 98 : 100}
+              paddingAngle={data.length > 1 ? (isDonut ? 3 : 1) : 0}
               stroke="#09090b"
-              strokeWidth={3}
+              strokeWidth={isDonut ? 3 : 2}
+              labelLine={false}
+              label={isDonut ? false : renderPercentLabel}
             >
               {data.map((_, index) => (
                 <Cell
@@ -299,6 +456,34 @@ export function DynamicVisualizer({
                   className="transition-all duration-200 hover:opacity-80 cursor-pointer"
                 />
               ))}
+              {isDonut && (
+                <Label
+                  position="center"
+                  content={({ viewBox }: any) => {
+                    const { cx, cy } = viewBox || {};
+                    if (cx === undefined || cy === undefined) return null;
+                    return (
+                      <g>
+                        <text x={cx} y={cy - 8} textAnchor="middle" fill="#a1a1aa" fontSize={11}>
+                          {additive ? "Total" : "Categories"}
+                        </text>
+                        <text
+                          x={cx}
+                          y={cy + 14}
+                          textAnchor="middle"
+                          fill="#f4f4f5"
+                          fontSize={22}
+                          fontWeight={600}
+                        >
+                          {additive
+                            ? formatNumber(total, { money: primaryMoney, compact: true })
+                            : data.length}
+                        </text>
+                      </g>
+                    );
+                  }}
+                />
+              )}
             </Pie>
           </PieChart>
         </ResponsiveContainer>
