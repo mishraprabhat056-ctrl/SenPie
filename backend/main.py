@@ -23,8 +23,9 @@ MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 CHART_TYPES = ["bar", "line", "area", "pie", "donut", "dumbbell", "heatmap"]
 PALETTE = ["#8b5cf6", "#10b981", "#f59e0b", "#06b6d4", "#f43f5e", "#6366f1"]
 SCHEMA_CACHE_TTL_SECONDS = 300
+SCHEMA_TEXT_MAX_CHARS = 4500
 
-app = FastAPI(title="SenPie Open-Source AI Analytics API", version="3.2.0")
+app = FastAPI(title="SenPie Open-Source AI Analytics API", version="3.3.5")
 
 app.add_middleware(
     CORSMiddleware,
@@ -84,7 +85,7 @@ def resolve_groq_client(api_key_override: Optional[str] = None) -> OpenAI:
     key = (api_key_override or env_key).strip()
     if not key:
         raise RuntimeError(
-            "GROQ_API_KEY is missing. Set it in backend/.env or provide it in Data Sources."
+            "GROQ_API_KEY is missing. Set it in .env or provide it in Data Sources."
         )
     if env_key and key == env_key:
         return client
@@ -117,11 +118,22 @@ def resolve_db_target(db_url_override: Optional[str] = None) -> Tuple[Any, bool]
 _schema_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 
+def _compact_sample_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    compact: Dict[str, Any] = {}
+    for k, v in row.items():
+        if isinstance(v, str) and len(v) > 80:
+            compact[k] = v[:77] + "..."
+        else:
+            compact[k] = v
+    return compact
+
+
 def _introspect_engine(target_engine: Any) -> Dict[str, Any]:
     inspector = inspect(target_engine)
     table_names = inspector.get_table_names()
     lines: List[str] = []
     all_fks: List[str] = []
+    table_meta: List[Dict[str, Any]] = []
 
     with target_engine.connect() as conn:
         for tbl in table_names:
@@ -139,9 +151,11 @@ def _introspect_engine(target_engine: Any) -> Dict[str, Any]:
 
             total_rows = int(conn.execute(text(f'SELECT COUNT(*) FROM "{tbl}"')).scalar() or 0)
             col_details: List[str] = []
+            col_names: List[str] = []
 
             for c in cols:
                 col_name = c["name"]
+                col_names.append(col_name)
                 col_type = str(c["type"])
                 detail = f"{col_name} ({col_type})"
 
@@ -153,46 +167,61 @@ def _introspect_engine(target_engine: Any) -> Dict[str, Any]:
                         or 0
                     )
                     null_pct = round((null_count / total_rows) * 100, 1)
-                    detail += f" [null_rate: {null_pct}%]"
+                    if null_pct > 0:
+                        detail += f" [null:{null_pct}%]"
 
                     type_lower = col_type.lower()
+                    col_lower = col_name.lower()
                     is_textish = any(
                         t in type_lower for t in ("char", "text", "varchar", "enum", "bool")
                     )
-                    if is_textish and not col_name.lower().endswith("_id"):
+                    skip_distinct = any(
+                        col_lower.endswith(s) for s in ("_id", "_uuid", "_code", "_at", "_date")
+                    ) or col_lower in ("id", "uuid")
+                    if is_textish and not skip_distinct:
                         distinct_rows = conn.execute(
                             text(
                                 f'SELECT DISTINCT "{col_name}" FROM "{tbl}" '
-                                f'WHERE "{col_name}" IS NOT NULL ORDER BY "{col_name}" LIMIT 16'
+                                f'WHERE "{col_name}" IS NOT NULL ORDER BY "{col_name}" LIMIT 10'
                             )
                         ).fetchall()
-                        if 0 < len(distinct_rows) <= 15:
-                            vals = [str(r[0]) for r in distinct_rows]
-                            detail += f" [values: {json.dumps(vals)}]"
+                        if 0 < len(distinct_rows) <= 8:
+                            vals = [str(r[0])[:30] for r in distinct_rows]
+                            detail += f" [vals:{json.dumps(vals)}]"
 
                 col_details.append(detail)
 
+            table_meta.append({"name": tbl, "rows": total_rows, "columns": col_names})
+
             sample_rows = [
-                dict(r._mapping)
-                for r in conn.execute(text(f'SELECT * FROM "{tbl}" LIMIT 2')).fetchall()
+                _compact_sample_row(dict(r._mapping))
+                for r in conn.execute(text(f'SELECT * FROM "{tbl}" LIMIT 1')).fetchall()
             ]
             block = (
                 f"Table: {tbl} (~{total_rows} rows)\n"
-                f"Columns:\n  - " + "\n  - ".join(col_details)
+                f"Cols: " + "; ".join(col_details)
             )
             if fk_notes:
-                block += "\nForeign Keys:\n  - " + "\n  - ".join(fk_notes)
-            block += f"\nSample rows: {json.dumps(sample_rows, default=str)}"
+                block += "\nFKs: " + "; ".join(fk_notes)
+            block += f"\nSample: {json.dumps(sample_rows, default=str)}"
             lines.append(block)
 
     if all_fks:
-        lines.append("JOIN PATHS SUMMARY:\n  - " + "\n  - ".join(all_fks))
+        lines.append("JOIN PATHS: " + "; ".join(all_fks))
+
+    schema_text = "\n\n".join(lines)
+    if len(schema_text) > SCHEMA_TEXT_MAX_CHARS:
+        schema_text = (
+            schema_text[:SCHEMA_TEXT_MAX_CHARS]
+            + "\n... [schema truncated for TPM budget]"
+        )
 
     return {
         "tables": table_names,
         "table_count": len(table_names),
+        "table_meta": table_meta,
         "foreign_keys": all_fks,
-        "text": "\n\n".join(lines),
+        "text": schema_text,
     }
 
 
@@ -255,37 +284,31 @@ def load_stats_for_target(target_engine: Any, is_custom: bool) -> Dict[str, Any]
 
 
 # ------------------------------------------------------------------- LLM ----
-DATA_RULES = """- Write exactly ONE read-only PostgreSQL SELECT (CTEs allowed). No semicolons, no DDL/DML.
-- Only use tables and columns that exist in the schema. Use FOREIGN KEY JOIN PATHS when joining tables.
-- When the user asks for "most booked", "count", "bookings", or "reviews", ALWAYS include an explicit COUNT(*)/COUNT(id) or review-count column in SELECT when a matching table/column exists.
-- Look at the sample rows: they show the REAL value formats. Columns typed as text can hold
-  numbers or currency (for example '$1,250.00'). Convert before aggregating:
-  NULLIF(REGEXP_REPLACE(col, '[^0-9.]', '', 'g'), '')::NUMERIC
-  Never compare a text column to a number directly.
-- In PostgreSQL, two-argument ROUND(x, 2) requires NUMERIC, not double precision. Always cast before rounding: ROUND((expr)::numeric, 2).
-- Cast category columns (bedroom counts, ids, dates) to text so they can label an axis.
-- Do NOT invent restrictive filters unless the user asks for them.
-- Give every output column a clear, descriptive snake_case alias (for example avg_price, max_price, listing_count).
-  Never use generic aliases such as value, value1, value2, metric or count1. Do not add filler words
-  such as all or any to aliases (use avg_price, not avg_price_all).
-- When rows are individual records or categories, ALWAYS select a human-readable label column
-  (name, title, neighbourhood, category...) and use it as the x axis. Never use a numeric id
-  as the label when a name-like column exists; select the name column too."""
+DATA_RULES = """- Write ONE read-only PostgreSQL SELECT (CTEs allowed). No semicolons, no DDL/DML.
+- Use only schema tables/columns and FOREIGN KEY JOIN PATHS. Include COUNT(*)/COUNT(id) when counts/bookings/reviews are asked.
+- Clean text currency/numbers before aggregating: NULLIF(REGEXP_REPLACE(col, '[^0-9.]', '', 'g'), '')::NUMERIC.
+- Cast before ROUND(x, 2): ROUND((expr)::numeric, 2). Cast category/id/date axis columns to text.
+- Do not invent filters. Use clear snake_case aliases (no generic value/metric/count1 or all/any filler).
+- Prefer human-readable label columns over numeric IDs for chart axes."""
+
+ADVANCED_SQL_PATTERNS = """- Use CTEs (clean/cast -> aggregate -> window/rank) for multi-part stats.
+- Window ops: AVG(...) OVER (), SUM(...) OVER () w/ NULLIF, RANK()/ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...), LAG(...), moving avg frame, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ...).
+- Aggregate in a CTE before windowing; guard division with NULLIF(..., 0)."""
 
 
 def _format_history_for_prompt(history: List[HistoryTurn]) -> str:
-    recent = history[-4:]
+    recent = history[-3:]
     if not recent:
         return ""
-    blocks: List[str] = ["RECENT CONVERSATION CONTEXT (LAST 3-4 TURNS):"]
+    blocks: List[str] = ["RECENT CONTEXT (LAST 3 TURNS):"]
     for idx, turn in enumerate(recent, start=1):
-        entry = f"Turn {idx} Question: {turn.question.strip()}"
+        entry = f"T{idx} Q: {turn.question.strip()[:160]}"
         if turn.sql:
-            entry += f"\nTurn {idx} Executed SQL: {turn.sql.strip()}"
+            entry += f"\nT{idx} SQL: {' '.join(turn.sql.split())[:260]}"
         if turn.answer_summary:
-            entry += f"\nTurn {idx} Summary: {turn.answer_summary.strip()[:240]}"
+            entry += f"\nT{idx} A: {turn.answer_summary.strip()[:120]}"
         blocks.append(entry)
-    return "\n\n".join(blocks)
+    return "\n".join(blocks)
 
 
 def _parse_json(content: str) -> Dict[str, Any]:
@@ -377,42 +400,30 @@ def plan_analysis(
     history: Optional[List[HistoryTurn]] = None,
 ) -> Dict[str, Any]:
     if viz_mode in CHART_TYPES:
-        viz_rule = (
-            f'The user chose the "{viz_mode}" chart. Set chart_type to "{viz_mode}" '
-            "and shape the query so the result fits that chart."
-        )
+        viz_rule = f'Set chart_type to "{viz_mode}" and shape the query to fit it.'
     else:
-        viz_rule = "Choose the chart_type that best fits the question and the data."
+        viz_rule = "Choose the best chart_type for the question and data."
 
     history_block = _format_history_for_prompt(history or [])
     history_section = f"\n\n{history_block}\n" if history_block else "\n"
 
-    system = f"""You are SenPie, an expert PostgreSQL analytics planner for a dashboard.
-Database schema:
+    system = f"""You are SenPie, a PostgreSQL analytics planner.
+Schema:
 
 {schema_text}{history_section}
 Rules:
 {DATA_RULES}
-- If the user asks a follow-up ("now slice that", "exclude...", "same for..."), adapt the prior SQL filters/groupings while respecting the schema.
-- Charts must stay readable. For comparisons across categories, ORDER BY the main metric DESC and LIMIT 12 (pie: LIMIT 6). Only time series may return more rows, ordered by time.
-- bar/line/area: one category or time column plus one or more numeric columns (at most 4).
-- pie/donut: one category column and exactly one numeric column (LIMIT 6). Use "donut" when showing share/part-to-whole with external labels.
-- dumbbell: one category column and two numeric columns to compare (e.g., prior vs. current value, or min vs. max across top categories, LIMIT 10).
-- heatmap: one category column plus two or more numeric columns.
-- Use display "table" when the user asks to list, show or see records or details, asks for "all" of something with many categories, or when the result has many text columns or more than 4 numeric columns. For tables use LIMIT 100 unless they ask for fewer. Otherwise use display "chart".
+{ADVANCED_SQL_PATTERNS}
+- Use RECENT CONTEXT only when the question implicitly references prior results, entities, filters, grains, or comparisons; otherwise write a standalone query.
+- Category comparisons: ORDER BY metric DESC LIMIT 12 (pie/donut: LIMIT 6 or LIMIT 8 AFTER any follow-up exclusions). Time series may return more rows ordered by time.
+- bar/line/area: x + 1..4 numeric cols; pie/donut: 1 cat + 1 numeric (ALWAYS apply LIMIT 6 or LIMIT 8 AFTER any follow-up exclusions so the donut renders readably); dumbbell: 1 cat + 2 numeric (LIMIT 10); heatmap: 1 cat + 2+ numeric.
+- Use display "table" for record listings/details or >4 numeric cols (LIMIT 100); else "chart".
 - {viz_rule}
 
-Respond with a JSON object only, with these keys:
-  "needs_query": boolean (false for greetings, small talk or anything not about the data),
-  "direct_answer": string (used only when needs_query is false: reply in 1-2 friendly sentences; for a greeting, greet back and suggest one example question about the tables above; never say there is no data),
-  "sql": string,
-  "chart_type": one of {CHART_TYPES},
-  "display": "chart" or "table",
-  "title": short chart title,
-  "description": one-line chart subtitle,
-  "x_key": the result column for the category / x axis (must equal a SQL alias),
-  "value_keys": array of numeric result columns to plot (must equal SQL aliases),
-  "column_labels": object mapping EVERY output column alias to a SHORT human-readable label of 1 to 3 words (maximum 20 characters)."""
+Return JSON only:
+  "needs_query": bool, "direct_answer": string, "sql": string, "chart_type": one of {CHART_TYPES},
+  "display": "chart" | "table", "title": string, "description": string,
+  "x_key": string, "value_keys": [string], "column_labels": {{alias: short_label_max_20_chars}}."""
 
     user = question if not error_feedback else f"{question}\n\n{error_feedback}\nFix the query."
     return llm_json(groq_client, system, user)
@@ -427,27 +438,18 @@ def summarize(
     extra_evidence: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     system = (
-        "You are SenPie, an enterprise data analyst. Answer using ONLY the query results provided. "
-        "Do not invent numbers or causes the data does not show. "
-        "If the query results answer part of the question, report those exact figures first, and explicitly note "
-        "any requested metric (such as booking counts or review counts) that was absent from the returned columns or schema. "
-        "Write plain text only: no markdown, no tables, no asterisks, no headings. "
-        + (
-            "Give a thorough answer: key figures, outliers or variances, and likely drivers the data supports. "
-            "Up to 6 sentences."
-            if deep
-            else "Be concise: 2 to 3 sentences with the key figures."
-        )
+        "Answer using ONLY the query results. Do not invent numbers or causes. "
+        "Report available figures first and note any missing requested metrics. "
+        "Never list out more than 5 individual categories in prose—summarize the top highlights, total count, and any excluded items only. "
+        "Plain text only (no markdown, tables, asterisks, or headings). "
+        + ("Up to 6 sentences with key figures, outliers, and drivers." if deep else "2 to 3 sentences.")
     )
     payload = (
-        f"Question: {question}\n\nSQL:\n{sql}\n\n"
-        f"Results (up to 40 rows):\n{json.dumps(rows[:40], default=str)}"
+        f"Q: {question}\nSQL: {sql}\n"
+        f"Rows (<=25): {json.dumps(rows[:25], default=str)}"
     )
     if extra_evidence:
-        payload += (
-            f"\n\nAdditional Deep Research Findings:\n"
-            f"{json.dumps(extra_evidence, default=str)}"
-        )
+        payload += f"\nExtra findings: {json.dumps(extra_evidence, default=str)}"
     return llm_text(groq_client, system, payload, max_tokens=1000 if deep else 700)
 
 
@@ -590,30 +592,25 @@ def run_deep_research_followups(
             "step": 1,
             "sql": primary_sql,
             "row_count": len(primary_rows),
-            "sample": primary_rows[:15],
+            "sample": primary_rows[:10],
         }
     ]
 
     for idx in range(max_followups):
         system = f"""You are SenPie's Deep Research investigator on a PostgreSQL database.
-Database schema:
+Schema:
 
 {schema_text}
 
 Rules:
 {DATA_RULES}
-- Decide if another read-only query would uncover meaningful drivers, outliers, or context not visible in previous results.
-- Keep follow-up queries focused and bounded (use GROUP BY / LIMIT 15).
-- If you already have a strong, well-supported answer, set "done": true and leave "sql" empty.
-
-Respond with JSON only:
-  "done": boolean,
-  "rationale": short 1-sentence reason for this step or why research is complete,
-  "sql": string (required when "done" is false, otherwise "")"""
+{ADVANCED_SQL_PATTERNS}
+- Run another read-only query only if it adds drivers, outliers, or context (GROUP BY / LIMIT 15).
+- Return JSON only: {{"done": bool, "rationale": string, "sql": string}}."""
 
         user_payload = (
-            f"User question: {question}\n\n"
-            f"Findings so far:\n{json.dumps(history_summary, default=str)}"
+            f"Q: {question}\n"
+            f"Findings: {json.dumps(history_summary, default=str)}"
         )
         decision = llm_json(groq_client, system, user_payload, max_tokens=900)
         if decision.get("done"):
@@ -645,7 +642,7 @@ Respond with JSON only:
                 "rationale": decision.get("rationale", ""),
                 "sql": followup_sql,
                 "columns": f_cols,
-                "rows": f_rows[:15],
+                "rows": f_rows[:10],
             }
             extra_findings.append(finding)
             history_summary.append(finding)
@@ -740,8 +737,7 @@ def run_pipeline(req: ChatRequest) -> ChatResponse:
                 break
             error_feedback = (
                 f"The previous SQL returned 0 rows:\n{sql}\n"
-                "Check the sample rows for the real value formats (text columns holding numbers or "
-                "currency, different spellings) and relax the filters."
+                "Check sample values (text columns holding currency/numbers, spellings) and relax filters."
             )
 
         if last_error is not None:
@@ -885,32 +881,112 @@ def _fmt_kpi(value: Any, fmt: str) -> str:
     return f"{n:,.0f}"
 
 
+def _is_numeric_col_type(col_type: str) -> bool:
+    t = col_type.lower()
+    return any(k in t for k in ("int", "numeric", "decimal", "real", "double", "float", "money"))
+
+
+def _skip_kpi_col(name: str) -> bool:
+    n = name.lower()
+    return n in {
+        "id", "uuid", "pk", "lat", "latitude", "lon", "lng", "longitude", "zip", "postal_code"
+    } or n.endswith(("_id", "_uuid", "_code", "_year", "_month", "_day"))
+
+
+def _fallback_kpis(
+    schema: Dict[str, Any],
+    target_engine: Any,
+    is_custom: bool,
+    existing_labels: set,
+    existing_values: set,
+) -> List[Dict[str, str]]:
+    """Fast, schema-agnostic fallback using cached table_meta counts first."""
+    table_meta: List[Dict[str, Any]] = schema.get("table_meta") or []
+    if not table_meta:
+        return []
+
+    ranked = sorted(table_meta, key=lambda t: t.get("rows", 0), reverse=True)
+    added: List[Dict[str, str]] = []
+
+    for tbl_info in ranked[:2]:
+        if (len(existing_labels) + len(added)) >= 3:
+            break
+        label = f"total_{tbl_info['name']}"
+        formatted = _fmt_kpi(tbl_info.get("rows", 0), "number")
+        if label.lower() in existing_labels or formatted in existing_values:
+            continue
+        added.append({"label": label, "value": formatted})
+        existing_labels.add(label.lower())
+        existing_values.add(formatted)
+
+    if (len(existing_labels) + len(added)) < 3:
+        primary_tbl = ranked[0]["name"]
+        inspector = inspect(target_engine)
+        for col in inspector.get_columns(primary_tbl):
+            if (len(existing_labels) + len(added)) >= 3:
+                break
+            col_name = col["name"]
+            if _skip_kpi_col(col_name) or not _is_numeric_col_type(str(col["type"])):
+                continue
+            label = f"avg_{col_name}"
+            if label.lower() in existing_labels:
+                continue
+            try:
+                sql = (
+                    f'SELECT AVG(NULLIF(REGEXP_REPLACE("{col_name}"::text, \'[^0-9.-]\', \'\', \'g\'), \'\')::numeric) '
+                    f'FROM "{primary_tbl}"'
+                )
+                cols, rows, _ = execute_readonly_on_target(target_engine, is_custom, sql)
+                if rows and cols and rows[0][cols[0]] is not None:
+                    formatted = _fmt_kpi(rows[0][cols[0]], "decimal")
+                    if formatted not in existing_values:
+                        added.append({"label": label, "value": formatted})
+                        existing_labels.add(label.lower())
+                        existing_values.add(formatted)
+                        break
+            except Exception as exc:
+                logger.debug("Fallback KPI skipped (%s): %s", label, getattr(exc, "orig", exc))
+
+    return added
+
+
 def build_kpis(groq_client: OpenAI, target_engine: Any, is_custom: bool) -> List[Dict[str, str]]:
     schema = load_schema_for_target(target_engine, is_custom)
-    system = f"""You choose headline metrics for a dashboard over this PostgreSQL database:
+    base_system = f"""Choose exactly 3 distinct headline metrics for a dashboard over this PostgreSQL schema:
 
 {schema['text']}
 
-Pick the 3 most meaningful headline metrics (totals, averages, counts). Rules:
+Rules:
 {DATA_RULES}
-- Each SQL must return exactly one row with exactly one numeric column.
+- Return 3 distinct KPIs with different labels and different underlying queries.
+- Each SQL must return 1 row and 1 numeric column.
 
-Respond with a JSON object only: {{"kpis": [{{"label": string, "sql": string, "format": "number" | "currency" | "percent" | "decimal"}}, ...]}} with exactly 3 items."""
-    plan = llm_json(groq_client, system, "Choose the 3 headline metrics.")
+JSON only: {{"kpis": [{{"label": string, "sql": string, "format": "number" | "currency" | "percent" | "decimal"}}]}}."""
+
+    plan = llm_json(groq_client, base_system, "Choose the 3 headline metrics.")
     kpis_out: List[Dict[str, str]] = []
-    for item in plan.get("kpis", [])[:3]:
+    seen_labels = set()
+    seen_values = set()
+
+    for item in (plan.get("kpis") or [])[:3]:
+        label = str(item.get("label") or "").strip()
+        sql = str(item.get("sql") or "").strip()
+        if not label or not sql or label.lower() in seen_labels:
+            continue
         try:
-            cols, rows, _ = execute_readonly_on_target(target_engine, is_custom, item["sql"])
-            if rows and cols:
-                kpis_out.append(
-                    {
-                        "label": item["label"],
-                        "value": _fmt_kpi(rows[0][cols[0]], item.get("format", "number")),
-                    }
-                )
+            cols, rows, _ = execute_readonly_on_target(target_engine, is_custom, sql)
+            if rows and cols and rows[0][cols[0]] is not None:
+                val = _fmt_kpi(rows[0][cols[0]], item.get("format", "number"))
+                kpis_out.append({"label": label, "value": val})
+                seen_labels.add(label.lower())
+                seen_values.add(val)
         except Exception as exc:
-            logger.warning("KPI failed (%s): %s", item.get("label"), getattr(exc, "orig", exc))
-    return kpis_out
+            logger.warning("KPI failed (%s): %s", label, str(getattr(exc, "orig", exc)).splitlines()[0])
+
+    if len(kpis_out) < 3:
+        kpis_out.extend(_fallback_kpis(schema, target_engine, is_custom, seen_labels, seen_values))
+
+    return kpis_out[:3]
 
 
 # ------------------------------------------------------------- endpoints ----
@@ -954,14 +1030,16 @@ def kpis(
         if target_engine is None or not effective_key:
             return {"kpis": []}
         groq_client = resolve_groq_client(groq_api_key)
-        cache_key = f"{db_url or 'env'}::{effective_key[-6:]}"
+        cache_key = f"{'env' if not is_custom else target_engine.url}::{effective_key[-6:]}"
         if cache_key not in _kpi_cache or refresh:
             try:
-                _kpi_cache[cache_key] = build_kpis(groq_client, target_engine, is_custom)
+                built = build_kpis(groq_client, target_engine, is_custom)
+                if built:
+                    _kpi_cache[cache_key] = built
             except Exception:
                 logger.exception("KPI generation failed")
-                return {"kpis": []}
-        return {"kpis": _kpi_cache[cache_key]}
+                return {"kpis": _kpi_cache.get(cache_key, [])}
+        return {"kpis": _kpi_cache.get(cache_key, [])}
     finally:
         if is_custom and target_engine is not None:
             target_engine.dispose()
@@ -998,7 +1076,7 @@ def chat(req: ChatRequest):
             missing.append("GROQ_API_KEY")
         if missing:
             return ChatResponse(
-                answer=f"⚠️ Backend setup incomplete: set {', '.join(missing)} in backend/.env or provide them in Data Sources."
+                answer=f"⚠️ Backend setup incomplete: set {', '.join(missing)} in .env or provide them in Data Sources."
             )
 
         return run_pipeline(req)
