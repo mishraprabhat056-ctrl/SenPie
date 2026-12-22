@@ -1,5 +1,4 @@
 """SenPie API (Groq edition): question -> LLM-written SQL -> read-only Postgres -> chart JSON."""
-import inspect as py_inspect
 import json
 import logging
 import os
@@ -11,20 +10,21 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from openai import BadRequestError, OpenAI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, inspect, text
 
 load_dotenv()
 
-from database import MAX_ROWS, engine, get_db_stats, get_schema_info, run_readonly_query
+from database import MAX_ROWS, engine, get_db_stats, run_readonly_query
 
 logger = logging.getLogger("senpie")
 
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 CHART_TYPES = ["bar", "line", "area", "pie", "donut", "dumbbell", "heatmap"]
 PALETTE = ["#8b5cf6", "#10b981", "#f59e0b", "#06b6d4", "#f43f5e", "#6366f1"]
+SCHEMA_CACHE_TTL_SECONDS = 300
 
-app = FastAPI(title="SenPie Open-Source AI Analytics API", version="3.1.0")
+app = FastAPI(title="SenPie Open-Source AI Analytics API", version="3.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -44,6 +44,12 @@ client = OpenAI(
 
 
 # ---------------------------------------------------------------- models ----
+class HistoryTurn(BaseModel):
+    question: str
+    sql: Optional[str] = None
+    answer_summary: Optional[str] = None
+
+
 class ChatRequest(BaseModel):
     query: str
     deep_research: bool = False
@@ -51,6 +57,7 @@ class ChatRequest(BaseModel):
     visualization: Optional[str] = None     # sent by the dashboard dropdown
     db_url: Optional[str] = None            # optional user-supplied Postgres URL
     groq_api_key: Optional[str] = None      # optional user-supplied Groq API key
+    history: List[HistoryTurn] = Field(default_factory=list)
 
 
 class ResearchStep(BaseModel):
@@ -96,7 +103,6 @@ def resolve_db_target(db_url_override: Optional[str] = None) -> Tuple[Any, bool]
     env_url = (os.getenv("DATABASE_URL") or "").strip()
     if env_url and raw == env_url and engine is not None:
         return engine, False
-    # SQLAlchemy defaults "postgresql://" to psycopg2; this project uses psycopg 3
     sa_url = "postgresql+psycopg://" + raw.split("://", 1)[1]
     return (
         create_engine(
@@ -108,25 +114,30 @@ def resolve_db_target(db_url_override: Optional[str] = None) -> Tuple[Any, bool]
     )
 
 
-_schema_cache: Dict[str, Dict[str, Any]] = {}
+_schema_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 
 def _introspect_engine(target_engine: Any) -> Dict[str, Any]:
     inspector = inspect(target_engine)
     table_names = inspector.get_table_names()
     lines: List[str] = []
+    all_fks: List[str] = []
 
     with target_engine.connect() as conn:
         for tbl in table_names:
             cols = inspector.get_columns(tbl)
             fks = inspector.get_foreign_keys(tbl)
-            fk_notes = [
-                f"{', '.join(fk['constrained_columns'])} -> {fk['referred_table']}({', '.join(fk['referred_columns'])})"
-                for fk in fks
-                if fk.get("constrained_columns") and fk.get("referred_table")
-            ]
+            fk_notes: List[str] = []
+            for fk in fks:
+                constrained = ", ".join(fk.get("constrained_columns") or [])
+                ref_table = fk.get("referred_table")
+                ref_cols = ", ".join(fk.get("referred_columns") or [])
+                if constrained and ref_table:
+                    note = f"{constrained} -> {ref_table}({ref_cols})"
+                    fk_notes.append(note)
+                    all_fks.append(f"{tbl}.{note}")
 
-            total_rows = conn.execute(text(f'SELECT COUNT(*) FROM "{tbl}"')).scalar() or 0
+            total_rows = int(conn.execute(text(f'SELECT COUNT(*) FROM "{tbl}"')).scalar() or 0)
             col_details: List[str] = []
 
             for c in cols:
@@ -135,22 +146,24 @@ def _introspect_engine(target_engine: Any) -> Dict[str, Any]:
                 detail = f"{col_name} ({col_type})"
 
                 if total_rows > 0:
-                    null_count = (
+                    null_count = int(
                         conn.execute(
                             text(f'SELECT COUNT(*) FROM "{tbl}" WHERE "{col_name}" IS NULL')
                         ).scalar()
                         or 0
                     )
-                    if null_count > 0:
-                        null_pct = round((null_count / total_rows) * 100, 1)
-                        detail += f" [nulls: {null_pct}%]"
+                    null_pct = round((null_count / total_rows) * 100, 1)
+                    detail += f" [null_rate: {null_pct}%]"
 
                     type_lower = col_type.lower()
-                    if any(t in type_lower for t in ("char", "text", "varchar", "enum")):
+                    is_textish = any(
+                        t in type_lower for t in ("char", "text", "varchar", "enum", "bool")
+                    )
+                    if is_textish and not col_name.lower().endswith("_id"):
                         distinct_rows = conn.execute(
                             text(
                                 f'SELECT DISTINCT "{col_name}" FROM "{tbl}" '
-                                f'WHERE "{col_name}" IS NOT NULL LIMIT 16'
+                                f'WHERE "{col_name}" IS NOT NULL ORDER BY "{col_name}" LIMIT 16'
                             )
                         ).fetchall()
                         if 0 < len(distinct_rows) <= 15:
@@ -172,9 +185,13 @@ def _introspect_engine(target_engine: Any) -> Dict[str, Any]:
             block += f"\nSample rows: {json.dumps(sample_rows, default=str)}"
             lines.append(block)
 
+    if all_fks:
+        lines.append("JOIN PATHS SUMMARY:\n  - " + "\n  - ".join(all_fks))
+
     return {
         "tables": table_names,
         "table_count": len(table_names),
+        "foreign_keys": all_fks,
         "text": "\n\n".join(lines),
     }
 
@@ -183,11 +200,14 @@ def load_schema_for_target(
     target_engine: Any, is_custom: bool, refresh: bool = False
 ) -> Dict[str, Any]:
     cache_key = str(target_engine.url)
-    if not refresh and cache_key in _schema_cache:
-        return _schema_cache[cache_key]
+    now = time.monotonic()
+    cached = _schema_cache.get(cache_key)
+    if not refresh and cached and (now - cached[0]) < SCHEMA_CACHE_TTL_SECONDS:
+        return cached[1]
     info = _introspect_engine(target_engine)
-    _schema_cache[cache_key] = info
+    _schema_cache[cache_key] = (now, info)
     return info
+
 
 def execute_readonly_on_target(
     target_engine: Any, is_custom: bool, sql: str
@@ -236,7 +256,8 @@ def load_stats_for_target(target_engine: Any, is_custom: bool) -> Dict[str, Any]
 
 # ------------------------------------------------------------------- LLM ----
 DATA_RULES = """- Write exactly ONE read-only PostgreSQL SELECT (CTEs allowed). No semicolons, no DDL/DML.
-- Only use tables and columns that exist in the schema.
+- Only use tables and columns that exist in the schema. Use FOREIGN KEY JOIN PATHS when joining tables.
+- When the user asks for "most booked", "count", "bookings", or "reviews", ALWAYS include an explicit COUNT(*)/COUNT(id) or review-count column in SELECT when a matching table/column exists.
 - Look at the sample rows: they show the REAL value formats. Columns typed as text can hold
   numbers or currency (for example '$1,250.00'). Convert before aggregating:
   NULLIF(REGEXP_REPLACE(col, '[^0-9.]', '', 'g'), '')::NUMERIC
@@ -252,6 +273,21 @@ DATA_RULES = """- Write exactly ONE read-only PostgreSQL SELECT (CTEs allowed). 
   as the label when a name-like column exists; select the name column too."""
 
 
+def _format_history_for_prompt(history: List[HistoryTurn]) -> str:
+    recent = history[-4:]
+    if not recent:
+        return ""
+    blocks: List[str] = ["RECENT CONVERSATION CONTEXT (LAST 3-4 TURNS):"]
+    for idx, turn in enumerate(recent, start=1):
+        entry = f"Turn {idx} Question: {turn.question.strip()}"
+        if turn.sql:
+            entry += f"\nTurn {idx} Executed SQL: {turn.sql.strip()}"
+        if turn.answer_summary:
+            entry += f"\nTurn {idx} Summary: {turn.answer_summary.strip()[:240]}"
+        blocks.append(entry)
+    return "\n\n".join(blocks)
+
+
 def _parse_json(content: str) -> Dict[str, Any]:
     text_ = (content or "").strip()
     fenced = re.search(r"```(?:json)?\s*(.*?)```", text_, re.DOTALL)
@@ -263,14 +299,13 @@ def _parse_json(content: str) -> Dict[str, Any]:
         candidates.append(braces.group(0))
     for cand in candidates:
         try:
-            return json.loads(cand, strict=False)  # strict=False allows newlines inside SQL strings
+            return json.loads(cand, strict=False)
         except json.JSONDecodeError:
             continue
     raise RuntimeError("The model did not return valid JSON. Please try again.")
 
 
 def _failed_generation(exc: Exception) -> str:
-    """Groq puts the model's attempted output in the 400 body; reuse it if we can."""
     body = getattr(exc, "body", None)
     if isinstance(body, dict):
         err = body.get("error", body)
@@ -288,7 +323,7 @@ def llm_json(
             "model": MODEL,
             "messages": messages,
             "temperature": 0.1,
-            "max_tokens": max(max_tokens, 4096),  # gpt-oss spends part of this on reasoning
+            "max_tokens": max(max_tokens, 4096),
         }
         if "gpt-oss" in MODEL:
             kwargs["extra_body"] = {"reasoning_effort": "low"}
@@ -310,7 +345,7 @@ def llm_json(
                 except RuntimeError:
                     pass
         except RuntimeError:
-            pass  # unparsable output: try again without JSON mode
+            pass
     raise RuntimeError(
         "The AI model couldn't produce a valid query plan for that question. "
         "Please try rephrasing it."
@@ -339,6 +374,7 @@ def plan_analysis(
     viz_mode: str,
     schema_text: str,
     error_feedback: Optional[str],
+    history: Optional[List[HistoryTurn]] = None,
 ) -> Dict[str, Any]:
     if viz_mode in CHART_TYPES:
         viz_rule = (
@@ -348,13 +384,16 @@ def plan_analysis(
     else:
         viz_rule = "Choose the chart_type that best fits the question and the data."
 
+    history_block = _format_history_for_prompt(history or [])
+    history_section = f"\n\n{history_block}\n" if history_block else "\n"
+
     system = f"""You are SenPie, an expert PostgreSQL analytics planner for a dashboard.
 Database schema:
 
-{schema_text}
-
+{schema_text}{history_section}
 Rules:
 {DATA_RULES}
+- If the user asks a follow-up ("now slice that", "exclude...", "same for..."), adapt the prior SQL filters/groupings while respecting the schema.
 - Charts must stay readable. For comparisons across categories, ORDER BY the main metric DESC and LIMIT 12 (pie: LIMIT 6). Only time series may return more rows, ordered by time.
 - bar/line/area: one category or time column plus one or more numeric columns (at most 4).
 - pie/donut: one category column and exactly one numeric column (LIMIT 6). Use "donut" when showing share/part-to-whole with external labels.
@@ -373,7 +412,7 @@ Respond with a JSON object only, with these keys:
   "description": one-line chart subtitle,
   "x_key": the result column for the category / x axis (must equal a SQL alias),
   "value_keys": array of numeric result columns to plot (must equal SQL aliases),
-  "column_labels": object mapping EVERY output column alias to a SHORT human-readable label of 1 to 3 words (maximum 20 characters), for example {{"avg_price": "Avg price", "max_price": "Max price", "beds": "Bedrooms", "listing_name": "Listing"}}. No filler words like All or Any, and no units unless essential."""
+  "column_labels": object mapping EVERY output column alias to a SHORT human-readable label of 1 to 3 words (maximum 20 characters)."""
 
     user = question if not error_feedback else f"{question}\n\n{error_feedback}\nFix the query."
     return llm_json(groq_client, system, user)
@@ -390,6 +429,8 @@ def summarize(
     system = (
         "You are SenPie, an enterprise data analyst. Answer using ONLY the query results provided. "
         "Do not invent numbers or causes the data does not show. "
+        "If the query results answer part of the question, report those exact figures first, and explicitly note "
+        "any requested metric (such as booking counts or review counts) that was absent from the returned columns or schema. "
         "Write plain text only: no markdown, no tables, no asterisks, no headings. "
         + (
             "Give a thorough answer: key figures, outliers or variances, and likely drivers the data supports. "
@@ -422,14 +463,12 @@ _FILLER_WORDS = {"all", "any", "the", "of"}
 
 
 def _label(key: str) -> str:
-    """Short, readable fallback label from a column alias (avg_price_all -> Avg Price)."""
     parts = [p for p in re.split(r"[_\s]+", key.strip()) if p]
     kept = [p for p in parts if p.lower() not in _FILLER_WORDS] or parts
     return " ".join(kept).title()[:24]
 
 
 def _is_id_like(col: str) -> bool:
-    """Columns that are identifiers, not something to chart or use as a label."""
     return bool(re.search(r"(^|_)(id|uuid|pk)$", col.lower()))
 
 
@@ -463,7 +502,6 @@ def decide_display(
     value_keys: List[str],
     viz_mode: str,
 ) -> Dict[str, Any]:
-    """Server-side guard so the dashboard never draws an unreadable chart."""
     n = len(rows)
     explicit = viz_mode in CHART_TYPES
     chart_type = viz_mode if explicit else plan.get("chart_type")
@@ -534,6 +572,7 @@ def decide_display(
         "note": note,
     }
 
+
 def run_deep_research_followups(
     groq_client: OpenAI,
     target_engine: Any,
@@ -545,7 +584,6 @@ def run_deep_research_followups(
     steps: List[ResearchStep],
     max_followups: int = 2,
 ) -> List[Dict[str, Any]]:
-    """Iteratively runs follow-up read-only SQL queries to uncover drivers & outliers."""
     extra_findings: List[Dict[str, Any]] = []
     history_summary = [
         {
@@ -622,6 +660,8 @@ Respond with JSON only:
             break
 
     return extra_findings
+
+
 def build_table(
     title: str,
     columns: List[str],
@@ -658,7 +698,7 @@ def run_pipeline(req: ChatRequest) -> ChatResponse:
         steps = [
             ResearchStep(
                 step="Live Schema Introspection",
-                detail=f"Scanned {schema['table_count']} tables from the connected database",
+                detail=f"Scanned {schema['table_count']} tables ({len(schema.get('foreign_keys', []))} FKs)",
             )
         ]
 
@@ -672,7 +712,12 @@ def run_pipeline(req: ChatRequest) -> ChatResponse:
 
         for attempt in range(2):
             plan = plan_analysis(
-                groq_client, req.query, viz_mode, schema["text"], error_feedback
+                groq_client,
+                req.query,
+                viz_mode,
+                schema["text"],
+                error_feedback,
+                history=req.history,
             )
             if not plan.get("needs_query"):
                 return ChatResponse(
@@ -876,7 +921,6 @@ def health():
 
 @app.get("/api/db-info")
 def db_info(db_url: Optional[str] = None):
-    """Real database name, table count and row count for the sidebar."""
     target_engine, is_custom = resolve_db_target(db_url)
     try:
         if target_engine is None:
@@ -904,7 +948,6 @@ def kpis(
     db_url: Optional[str] = None,
     groq_api_key: Optional[str] = None,
 ):
-    """Headline metrics chosen by the LLM from the connected schema (cached per target)."""
     target_engine, is_custom = resolve_db_target(db_url)
     try:
         effective_key = (groq_api_key or os.getenv("GROQ_API_KEY") or "").strip()
@@ -926,13 +969,16 @@ def kpis(
 
 @app.get("/api/schema")
 def schema(refresh: bool = False, db_url: Optional[str] = None):
-    """Quick check that the database connection and schema reading work."""
     target_engine, is_custom = resolve_db_target(db_url)
     try:
         if target_engine is None:
             return {"tables": [], "table_count": 0}
         info = load_schema_for_target(target_engine, is_custom, refresh=refresh)
-        return {"tables": info["tables"], "table_count": info["table_count"]}
+        return {
+            "tables": info["tables"],
+            "table_count": info["table_count"],
+            "foreign_keys": info.get("foreign_keys", []),
+        }
     except Exception as exc:
         reason = str(getattr(exc, "orig", exc)).splitlines()[0]
         return {"tables": [], "table_count": 0, "error": reason}
