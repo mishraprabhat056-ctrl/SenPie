@@ -118,6 +118,7 @@ export function DynamicVisualizer({
   activeType,
 }: DynamicVisualizerProps) {
   const { data, xAxisKey, dataKeys } = config;
+  const chartKind: string = activeType;
 
   if (!data || data.length === 0 || dataKeys.length === 0) {
     return (
@@ -179,7 +180,7 @@ export function DynamicVisualizer({
   const chartMargin = { top: 20, right: 20, left: 4, bottom: 5 };
 
   // ---- Heatmap (per-column min/max scaling) ----
-  if (activeType === "heatmap") {
+  if (chartKind === "heatmap") {
     const maxs: Record<string, number> = {};
     dataKeys.forEach((dk) => {
       const colVals = data.map((row) => Number(row[dk.key]) || 0);
@@ -279,7 +280,7 @@ export function DynamicVisualizer({
   }
 
   // ---- Dumbbell (compares two metrics per category) ----
-  if (activeType === "dumbbell") {
+  if (chartKind === "dumbbell") {
     if (dataKeys.length < 2) {
       return (
         <div className="flex h-[320px] w-full flex-col items-center justify-center gap-1 text-center">
@@ -301,7 +302,7 @@ export function DynamicVisualizer({
     const values = data.flatMap((row) => [Number(row[a.key]) || 0, Number(row[b.key]) || 0]);
     let lo = Math.min(...values);
     const hi = Math.max(...values);
-    if (lo > 0 && lo < hi * 0.3) lo = 0; // keep a zero baseline when the values are far apart
+    if (lo > 0 && lo < hi * 0.3) lo = 0;
     const pad = (hi - lo) * 0.08 || 1;
     const min = lo === 0 ? 0 : lo - pad;
     const max = hi + pad;
@@ -401,8 +402,8 @@ export function DynamicVisualizer({
   }
 
   // ---- Pie / Donut ----
-  if (activeType === "pie" || activeType === "donut") {
-    const isDonut = activeType === "donut";
+  if (chartKind === "pie" || chartKind === "donut") {
+    const isDonut = chartKind === "donut";
     const primary = dataKeys[0];
     const primaryMoney = isMoney(primary);
     const total = data.reduce((sum, row) => sum + (Number(row[primary.key]) || 0), 0);
@@ -492,7 +493,7 @@ export function DynamicVisualizer({
   }
 
   // ---- Line ----
-  if (activeType === "line") {
+  if (chartKind === "line") {
     return (
       <div className="h-[320px] w-full pt-4">
         <ResponsiveContainer width="100%" height="100%">
@@ -528,7 +529,7 @@ export function DynamicVisualizer({
   }
 
   // ---- Area ----
-  if (activeType === "area") {
+  if (chartKind === "area") {
     return (
       <div className="h-[320px] w-full pt-4">
         <ResponsiveContainer width="100%" height="100%">

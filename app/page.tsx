@@ -11,6 +11,8 @@ import {
   LayoutDashboard,
   LineChart as LineChartIcon,
   Microscope,
+  PanelLeftClose,
+  PanelLeftOpen,
   PieChart as PieChartIcon,
   Plus,
   Send,
@@ -23,6 +25,8 @@ import {
   RotateCcw,
   Presentation,
   Image as ImageIcon,
+  Trash2,
+  Unplug,
 } from "lucide-react";
 import PptxGenJS from "pptxgenjs";
 import { Button } from "@/components/ui/button";
@@ -40,6 +44,15 @@ import { ChartConfig, ChartType, ChatMessage } from "@/types/dashboard";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 const VIVID_HEX = ["8B5CF6", "10B981", "F59E0B", "06B6D4", "F43F5E", "6366F1"];
+const DB_LIBRARY_STORAGE_KEY = "senpie_db_library_v1";
+const ACTIVE_DB_STORAGE_KEY = "senpie_active_db_id_v1";
+const DEFAULT_ENV_ENTRY: SavedDatabase = {
+  id: "default-env",
+  label: "Default (.env)",
+  dbUrl: "",
+  groqApiKey: "",
+  isDefaultEnv: true,
+};
 
 type Kpi = { label: string; value: string; delta?: string };
 type DbInfo = {
@@ -54,12 +67,23 @@ type ConnectionConfig = {
   dbUrl: string;
   groqApiKey: string;
 };
+type SavedDatabase = {
+  id: string;
+  label: string;
+  dbUrl: string;
+  groqApiKey: string;
+  tableCount?: number;
+  rowCount?: number;
+  isDefaultEnv?: boolean;
+};
 type ActiveView = "canvas" | "sources";
 type TurnHistoryItem = {
   question: string;
   sql?: string;
   answer_summary?: string;
 };
+type LiveIntervalSec = 0 | 5 | 15 | 60;
+type LiveStatus = "idle" | "syncing" | "live" | "paused" | "error";
 
 const formatCount = (n: number) =>
   n >= 1_000_000
@@ -96,6 +120,69 @@ type DeckSlide = {
   summary?: string;
   included: boolean;
 };
+type SqlRunPayload = {
+  sql_executed: string;
+  elapsed_ms: number;
+  data_results: Record<string, unknown>[];
+  chart_meta: Record<string, unknown> | null;
+  chart: ChartConfig | null;
+  table: TableData;
+  display: "chart" | "table" | "none" | string;
+};
+
+function inferDbLabel(dbUrl: string, fallbackName?: string | null): string {
+  if (fallbackName && fallbackName.trim()) return fallbackName.trim();
+  const trimmed = dbUrl.trim();
+  if (!trimmed) return "Default (.env)";
+  try {
+    const parsed = new URL(trimmed);
+    const dbName = parsed.pathname.replace(/^\/+/, "").split("?")[0];
+    return dbName || parsed.hostname || "PostgreSQL DB";
+  } catch {
+    return "Custom PostgreSQL";
+  }
+}
+
+function buildFallbackChart(
+  rows: Record<string, unknown>[],
+  title: string,
+  preferredType: ChartType
+): ChartConfig | null {
+  if (!rows || rows.length === 0) return null;
+  const sample = rows[0];
+  const keys = Object.keys(sample);
+  if (keys.length < 2) return null;
+
+  const numericKeys = keys.filter((k) => {
+    const val = rows.find((r) => r[k] !== null && r[k] !== undefined)?.[k];
+    return typeof val === "number" || (typeof val === "string" && val.trim() !== "" && Number.isFinite(Number(val)));
+  });
+  const labelKeys = keys.filter((k) => !numericKeys.includes(k));
+  const xAxisKey = labelKeys[0] ?? keys[0];
+  const yKeys = numericKeys.filter((k) => k !== xAxisKey);
+  if (yKeys.length === 0) return null;
+
+  return {
+    title: title || "Live Visualization",
+    description: `${rows.length} rows`,
+    type: preferredType,
+    xAxisKey,
+    dataKeys: yKeys.slice(0, 4).map((k, idx) => ({
+      key: k,
+      label: k.replace(/_/g, " "),
+      color: `#${VIVID_HEX[idx % VIVID_HEX.length]}`,
+    })),
+    data: rows.map((r) => {
+      const normalized: Record<string, unknown> = { ...r };
+      for (const yk of yKeys) {
+        const raw = r[yk];
+        const num = Number(raw);
+        normalized[yk] = Number.isFinite(num) ? num : 0;
+      }
+      return normalized;
+    }),
+  } as ChartConfig;
+}
 
 const formatCell = (value: unknown, numeric: boolean) => {
   if (value === null || value === undefined) return "—";
@@ -247,6 +334,152 @@ function ResultTable({ data }: { data: TableData }) {
   );
 }
 
+function SqlEditorPanel({
+  sql,
+  apiUrl,
+  dbUrl,
+  title,
+  visualization,
+  onResult,
+}: {
+  sql: string;
+  apiUrl: string;
+  dbUrl?: string;
+  title: string;
+  visualization: string;
+  onResult: (payload: SqlRunPayload) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState(sql);
+  const [copied, setCopied] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [meta, setMeta] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraft(sql);
+    setError(null);
+  }, [sql]);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(draft);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setError("Could not copy SQL to clipboard.");
+    }
+  };
+
+  const handleRun = async () => {
+    setRunning(true);
+    setError(null);
+    try {
+      const res = await fetch(`${apiUrl}/api/sql/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sql: draft,
+          title,
+          visualization,
+          db_url: dbUrl?.trim() || null,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data?.detail || `Query failed (${res.status}).`);
+        return;
+      }
+      setMeta(`${data.data_results?.length ?? 0} rows in ${data.elapsed_ms ?? 0} ms`);
+      onResult(data as SqlRunPayload);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Network error running SQL.");
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <div className="mt-5 rounded-xl border border-zinc-800/90 bg-zinc-950/80">
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        className="flex w-full items-center justify-between px-4 py-2.5 text-left text-xs font-medium text-zinc-300 hover:text-white transition-colors"
+      >
+        <span className="inline-flex items-center gap-2">
+          <Database className="h-3.5 w-3.5 text-indigo-400" />
+          SQL Editor &amp; Guardrails
+          {sql ? (
+            <span className="rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 border border-zinc-800">
+              Read-only
+            </span>
+          ) : (
+            <span className="rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 border border-zinc-800">
+              Draft
+            </span>
+          )}
+        </span>
+        <span className="text-zinc-400">{open ? "Hide" : "Show"}</span>
+      </button>
+
+      {open && (
+        <div className="border-t border-zinc-800/80 p-3.5 space-y-2.5">
+          <textarea
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            rows={6}
+            spellCheck={false}
+            placeholder="SELECT ... FROM ... LIMIT 20"
+            className="w-full rounded-lg border border-zinc-800 bg-zinc-900 p-2.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-indigo-500 focus:outline-none"
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleRun}
+                disabled={running || !draft.trim()}
+                className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50 transition-colors"
+              >
+                {running ? "Running..." : "Run SQL"}
+              </button>
+              <button
+                type="button"
+                onClick={handleCopy}
+                disabled={!draft.trim()}
+                className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 transition-colors"
+              >
+                {copied ? "Copied" : "Copy SQL"}
+              </button>
+              {sql && draft !== sql && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraft(sql);
+                    setError(null);
+                  }}
+                  className="rounded-lg px-2.5 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+            <div className="text-[11px] font-mono text-zinc-400">
+              {meta ?? "SELECT/WITH only · statement timeout"}
+            </div>
+          </div>
+
+          {error && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
+              {error}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 type VizMode = "auto" | ChartType;
 
 const WELCOME_MESSAGE: ChatMessage = {
@@ -259,10 +492,17 @@ const WELCOME_MESSAGE: ChatMessage = {
 
 export default function SenPieDashboard() {
   const [activeView, setActiveView] = useState<ActiveView>("canvas");
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  const [dbLibrary, setDbLibrary] = useState<SavedDatabase[]>([DEFAULT_ENV_ENTRY]);
+  const [activeDbId, setActiveDbId] = useState<string>(DEFAULT_ENV_ENTRY.id);
+  const [libraryHydrated, setLibraryHydrated] = useState(false);
+
   const [connConfig, setConnConfig] = useState<ConnectionConfig>({
     dbUrl: "",
     groqApiKey: "",
   });
+  const [draftLabel, setDraftLabel] = useState("");
   const [draftDbUrl, setDraftDbUrl] = useState("");
   const [draftGroqKey, setDraftGroqKey] = useState("");
   const [sourceFeedback, setSourceFeedback] = useState<{
@@ -270,6 +510,7 @@ export default function SenPieDashboard() {
     message: string;
   } | null>(null);
   const [testingConn, setTestingConn] = useState(false);
+  const [switchingDbId, setSwitchingDbId] = useState<string | null>(null);
 
   const [inputQuery, setInputQuery] = useState("");
   const [deepResearch, setDeepResearch] = useState(false);
@@ -277,6 +518,7 @@ export default function SenPieDashboard() {
   const [vizMode, setVizMode] = useState<VizMode>("auto");
   const [chartConfig, setChartConfig] = useState<ChartConfig | null>(null);
   const [latestSummary, setLatestSummary] = useState<string>("");
+  const [latestSql, setLatestSql] = useState<string>("");
   const [dbInfo, setDbInfo] = useState<DbInfo | null>(null);
   const [kpis, setKpis] = useState<Kpi[]>([]);
   const [kpisLoading, setKpisLoading] = useState(true);
@@ -285,10 +527,64 @@ export default function SenPieDashboard() {
   const [messages, setMessages] = useState<ChatMessage[]>([WELCOME_MESSAGE]);
   const [turnHistory, setTurnHistory] = useState<TurnHistoryItem[]>([]);
   const [exportingPptx, setExportingPptx] = useState(false);
-  const [chartHistory, setChartHistory] = useState<
+  const [, setChartHistory] = useState<
     { chart: ChartConfig; summary?: string }[]
   >([]);
   const [deckSlides, setDeckSlides] = useState<DeckSlide[]>([]);
+
+  // Real-time widget polling state (LLM compiles once, SQL runs on interval)
+  const [liveIntervalSec, setLiveIntervalSec] = useState<LiveIntervalSec>(0);
+  const [liveStatus, setLiveStatus] = useState<LiveStatus>("idle");
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const lastRowsSigRef = useRef<string>("");
+  const liveInFlightRef = useRef<boolean>(false);
+
+  const resetLiveState = useCallback(() => {
+    setLiveIntervalSec(0);
+    setLiveStatus("idle");
+    setLastSyncedAt(null);
+    setLiveError(null);
+    lastRowsSigRef.current = "";
+    liveInFlightRef.current = false;
+  }, []);
+
+  // Hydrate saved DB library from localStorage once on mount (respecting explicit deletion of default-env)
+  useEffect(() => {
+    try {
+      const rawLib = window.localStorage.getItem(DB_LIBRARY_STORAGE_KEY);
+      const rawActiveId = window.localStorage.getItem(ACTIVE_DB_STORAGE_KEY);
+
+      let parsedList: SavedDatabase[] = [DEFAULT_ENV_ENTRY];
+      if (rawLib !== null) {
+        const parsed = JSON.parse(rawLib) as SavedDatabase[];
+        parsedList = Array.isArray(parsed) ? parsed : [];
+      }
+
+      const chosenActive = parsedList.find((d) => d.id === rawActiveId) ?? null;
+
+      setDbLibrary(parsedList);
+      setActiveDbId(chosenActive?.id ?? "");
+      setConnConfig({
+        dbUrl: chosenActive?.dbUrl ?? "",
+        groqApiKey: chosenActive?.groqApiKey ?? "",
+      });
+    } catch {
+      // ignore storage errors
+    } finally {
+      setLibraryHydrated(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!libraryHydrated) return;
+    try {
+      window.localStorage.setItem(DB_LIBRARY_STORAGE_KEY, JSON.stringify(dbLibrary));
+      window.localStorage.setItem(ACTIVE_DB_STORAGE_KEY, activeDbId);
+    } catch {
+      // ignore storage errors
+    }
+  }, [dbLibrary, activeDbId, libraryHydrated]);
 
   const getSlideKey = (slide: {
     kind: "chart" | "table";
@@ -364,24 +660,62 @@ export default function SenPieDashboard() {
   const chartBoxRef = useRef<HTMLDivElement | null>(null);
 
   const loadOverview = useCallback(
-    async (override?: ConnectionConfig) => {
+    async (override?: ConnectionConfig, targetDbId?: string) => {
       const active = override ?? connConfig;
+      if (!targetDbId) {
+        setDbInfo({
+          connected: false,
+          name: null,
+          table_count: 0,
+          row_count: 0,
+          error: "No active database selected",
+        });
+        setKpis([]);
+        setKpisLoading(false);
+        return;
+      }
+
       setKpisLoading(true);
+      let nextDbInfo: DbInfo = {
+        connected: false,
+        name: null,
+        table_count: 0,
+        row_count: 0,
+      };
+
       try {
         const params = new URLSearchParams();
         if (active.dbUrl.trim()) params.set("db_url", active.dbUrl.trim());
         const qs = params.toString() ? `?${params.toString()}` : "";
         const res = await fetch(`${API_URL}/api/db-info${qs}`);
         const raw = await res.json();
-        setDbInfo({
+        nextDbInfo = {
           connected: Boolean(raw.connected),
           name: raw.name ?? raw.database ?? null,
           table_count: Number(raw.table_count ?? 0),
           row_count: Number(raw.row_count ?? 0),
           error: raw.error ?? raw.detail,
-        });
+        };
+        setDbInfo(nextDbInfo);
       } catch {
-        setDbInfo({ connected: false, name: null, table_count: 0, row_count: 0 });
+        setDbInfo(nextDbInfo);
+      }
+
+      if (nextDbInfo.connected) {
+        setDbLibrary((prev) =>
+          prev.map((item) =>
+            item.id === targetDbId
+              ? {
+                  ...item,
+                  label: item.isDefaultEnv
+                    ? item.label
+                    : item.label || inferDbLabel(active.dbUrl, nextDbInfo.name),
+                  tableCount: nextDbInfo.table_count,
+                  rowCount: nextDbInfo.row_count,
+                }
+              : item
+          )
+        );
       }
 
       try {
@@ -402,14 +736,77 @@ export default function SenPieDashboard() {
   );
 
   useEffect(() => {
-    loadOverview();
-  }, [loadOverview]);
+    if (!libraryHydrated) return;
+    void loadOverview(connConfig, activeDbId || undefined);
+  }, [libraryHydrated]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleSelectDatabase = async (entry: SavedDatabase) => {
+    setSwitchingDbId(entry.id);
+    setSourceFeedback(null);
+    const nextCfg = { dbUrl: entry.dbUrl, groqApiKey: entry.groqApiKey };
+    setActiveDbId(entry.id);
+    setConnConfig(nextCfg);
+    setDraftLabel(entry.isDefaultEnv ? "" : entry.label);
+    setDraftDbUrl(entry.dbUrl);
+    setDraftGroqKey(entry.groqApiKey);
+    resetLiveState();
+    await loadOverview(nextCfg, entry.id);
+    setSwitchingDbId(null);
+  };
+
+  const handleDisconnectActive = () => {
+    setActiveDbId("");
+    setConnConfig({ dbUrl: "", groqApiKey: "" });
+    setDbInfo({
+      connected: false,
+      name: null,
+      table_count: 0,
+      row_count: 0,
+      error: "Disconnected",
+    });
+    setKpis([]);
+    resetLiveState();
+    setSourceFeedback({ ok: true, message: "Disconnected active database." });
+  };
+
+  const handleDeleteDatabase = async (entryId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+
+    const remaining = dbLibrary.filter((d) => d.id !== entryId);
+    setDbLibrary(remaining);
+
+    if (activeDbId === entryId) {
+      const fallback = remaining[0] ?? null;
+      if (fallback) {
+        const nextCfg = { dbUrl: fallback.dbUrl, groqApiKey: fallback.groqApiKey };
+        setActiveDbId(fallback.id);
+        setConnConfig(nextCfg);
+        setDraftLabel(fallback.isDefaultEnv ? "" : fallback.label);
+        setDraftDbUrl(fallback.dbUrl);
+        setDraftGroqKey(fallback.groqApiKey);
+        resetLiveState();
+        await loadOverview(nextCfg, fallback.id);
+      } else {
+        handleDisconnectActive();
+      }
+    }
+  };
+
+  const handleRestoreDefaultEnv = async () => {
+    const exists = dbLibrary.some((d) => d.id === DEFAULT_ENV_ENTRY.id);
+    if (!exists) {
+      setDbLibrary((prev) => [DEFAULT_ENV_ENTRY, ...prev]);
+    }
+    await handleSelectDatabase(DEFAULT_ENV_ENTRY);
+    setSourceFeedback({ ok: true, message: "Restored & switched to Default (.env)." });
+  };
 
   const handleSaveDataSources = async (e: React.FormEvent) => {
     e.preventDefault();
     setSourceFeedback(null);
     const trimmedDb = draftDbUrl.trim();
     const trimmedKey = draftGroqKey.trim();
+    const customLabel = draftLabel.trim();
 
     if (
       trimmedDb &&
@@ -439,13 +836,69 @@ export default function SenPieDashboard() {
         return;
       }
 
+      const resolvedName =
+        customLabel || inferDbLabel(trimmedDb, data.database || data.name);
+      const tableCount = Number(data.table_count ?? 0);
+      const rowCount = Number(data.row_count ?? 0);
+
+      let targetId = DEFAULT_ENV_ENTRY.id;
+      if (trimmedDb) {
+        const existingByUrl = dbLibrary.find(
+          (item) => !item.isDefaultEnv && item.dbUrl === trimmedDb
+        );
+        if (existingByUrl) {
+          targetId = existingByUrl.id;
+          setDbLibrary((prev) =>
+            prev.map((item) =>
+              item.id === existingByUrl.id
+                ? {
+                    ...item,
+                    label: customLabel || item.label || resolvedName,
+                    groqApiKey: trimmedKey || item.groqApiKey,
+                    tableCount,
+                    rowCount,
+                  }
+                : item
+            )
+          );
+        } else {
+          targetId = `db-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          const newEntry: SavedDatabase = {
+            id: targetId,
+            label: resolvedName,
+            dbUrl: trimmedDb,
+            groqApiKey: trimmedKey,
+            tableCount,
+            rowCount,
+          };
+          setDbLibrary((prev) => [...prev, newEntry]);
+        }
+      } else {
+        setDbLibrary((prev) => {
+          const hasDefault = prev.some((item) => item.id === DEFAULT_ENV_ENTRY.id);
+          if (!hasDefault) {
+            return [
+              { ...DEFAULT_ENV_ENTRY, groqApiKey: trimmedKey, tableCount, rowCount },
+              ...prev,
+            ];
+          }
+          return prev.map((item) =>
+            item.id === DEFAULT_ENV_ENTRY.id
+              ? { ...item, groqApiKey: trimmedKey, tableCount, rowCount }
+              : item
+          );
+        });
+      }
+
       const nextCfg = { dbUrl: trimmedDb, groqApiKey: trimmedKey };
+      setActiveDbId(targetId);
       setConnConfig(nextCfg);
+      resetLiveState();
       setSourceFeedback({
         ok: true,
-        message: `Connected to ${data.database || data.name || "PostgreSQL"} (${data.table_count ?? 0} tables).`,
+        message: `Added & connected to ${resolvedName} (${tableCount} tables).`,
       });
-      await loadOverview(nextCfg);
+      await loadOverview(nextCfg, targetId);
     } catch {
       setSourceFeedback({
         ok: false,
@@ -454,15 +907,6 @@ export default function SenPieDashboard() {
     } finally {
       setTestingConn(false);
     }
-  };
-
-  const handleResetSources = async () => {
-    setDraftDbUrl("");
-    setDraftGroqKey("");
-    const empty = { dbUrl: "", groqApiKey: "" };
-    setConnConfig(empty);
-    setSourceFeedback({ ok: true, message: "Reset to backend/.env defaults." });
-    await loadOverview(empty);
   };
 
   const findMainSvg = (): SVGSVGElement | null => {
@@ -521,7 +965,7 @@ export default function SenPieDashboard() {
 
       for (let i = 0; i < slidesToBuild.length; i++) {
         const item = slidesToBuild[i];
-        const effectiveType = item.chartType || item.chart?.type || "bar";
+        const effectiveType: string = item.chartType || item.chart?.type || "bar";
         const slide = pptx.addSlide();
         slide.background = { color: "09090B" };
 
@@ -638,12 +1082,15 @@ export default function SenPieDashboard() {
             });
           }
         } else if (item.table && item.table.columns.length > 0) {
-          const headers = item.table.columns.map((c) => c.label);
-          const body = item.table.rows
-            .slice(0, 15)
-            .map((r) =>
-              item.table!.columns.map((c) => formatCell(r[c.key], c.numeric))
-            );
+          const headers = item.table.columns.map((c) => ({
+            text: c.label,
+            options: { bold: true },
+          }));
+          const body = item.table.rows.slice(0, 15).map((r) =>
+            item.table!.columns.map((c) => ({
+              text: formatCell(r[c.key], c.numeric),
+            }))
+          );
           slide.addTable([headers, ...body], {
             x: 0.6,
             y: 1.25,
@@ -668,6 +1115,163 @@ export default function SenPieDashboard() {
         label: kpisLoading ? "Loading metric…" : "No metric yet",
         value: "—",
       }));
+
+  const applySqlPayload = useCallback(
+    (payload: SqlRunPayload, options?: { recordHistory?: boolean; preserveTab?: boolean }) => {
+      setLatestSql(payload.sql_executed);
+      lastRowsSigRef.current = JSON.stringify(payload.data_results ?? []);
+
+      const fallbackChart =
+        !payload.chart && payload.data_results?.length
+          ? buildFallbackChart(
+              payload.data_results,
+              payload.table?.title ?? chartConfig?.title ?? "Live Visualization",
+              vizMode === "auto" ? selectedChartType : vizMode
+            )
+          : null;
+
+      const resolvedChart = payload.chart ?? fallbackChart;
+
+      if (resolvedChart) {
+        setChartConfig(resolvedChart);
+        setChartHistory((prev) => {
+          const last = prev[prev.length - 1];
+          const sameTitle = last?.chart.title === resolvedChart.title;
+          const sameRows =
+            JSON.stringify(last?.chart.data ?? []) ===
+            JSON.stringify(resolvedChart.data ?? []);
+          if (sameTitle && sameRows) return prev;
+          return [...prev, { chart: resolvedChart, summary: latestSummary || undefined }];
+        });
+        const serverType = CHART_OPTIONS.find((o) => o.type === resolvedChart.type)?.type;
+        if (serverType && vizMode === "auto") {
+          setSelectedChartType(serverType);
+        }
+      } else if (payload.display === "table") {
+        setChartConfig(null);
+      }
+
+      if (payload.table) {
+        setTableData(payload.table);
+      }
+
+      if (!options?.preserveTab) {
+        setCanvasTab(resolvedChart ? "charts" : "table");
+      }
+
+      if (options?.recordHistory !== false) {
+        setTurnHistory((prev) =>
+          [
+            ...prev,
+            {
+              question: "Manual SQL Editor rerun",
+              sql: payload.sql_executed,
+              answer_summary: `${payload.data_results?.length ?? 0} rows in ${payload.elapsed_ms ?? 0} ms`,
+            },
+          ].slice(-4)
+        );
+      }
+    },
+    [chartConfig?.title, latestSummary, selectedChartType, vizMode]
+  );
+
+  const handleSqlRunResult = useCallback(
+    (payload: SqlRunPayload) => {
+      setLiveError(null);
+      applySqlPayload(payload, { recordHistory: true, preserveTab: false });
+    },
+    [applySqlPayload]
+  );
+
+  const runLiveTick = useCallback(async () => {
+    if (!latestSql.trim() || activeView !== "canvas" || !activeDbId) return;
+    if (liveInFlightRef.current) return;
+
+    liveInFlightRef.current = true;
+    setLiveStatus("syncing");
+
+    const preferredViz: string =
+      vizMode !== "auto"
+        ? vizMode
+        : canvasTab === "charts"
+        ? selectedChartType
+        : "auto";
+
+    try {
+      const res = await fetch(`${API_URL}/api/sql/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sql: latestSql,
+          title:
+            canvasTab === "table"
+              ? tableData?.title ?? "Live Query Result"
+              : chartConfig?.title ?? "Live Visualization",
+          visualization: preferredViz,
+          db_url: connConfig.dbUrl.trim() || null,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.detail || `Live refresh failed (${res.status})`);
+      }
+
+      const payload = data as SqlRunPayload;
+      const nextSig = JSON.stringify(payload.data_results ?? []);
+      setLastSyncedAt(new Date().toLocaleTimeString());
+      setLiveError(null);
+      setLiveStatus("live");
+
+      if (nextSig !== lastRowsSigRef.current) {
+        applySqlPayload(payload, { recordHistory: false, preserveTab: true });
+      }
+    } catch (err) {
+      setLiveStatus("error");
+      setLiveError(err instanceof Error ? err.message : "Live refresh error");
+    } finally {
+      liveInFlightRef.current = false;
+    }
+  }, [
+    activeDbId,
+    activeView,
+    applySqlPayload,
+    canvasTab,
+    chartConfig?.title,
+    connConfig.dbUrl,
+    latestSql,
+    selectedChartType,
+    tableData?.title,
+    vizMode,
+  ]);
+
+  useEffect(() => {
+    if (liveIntervalSec === 0 || !latestSql.trim() || activeView !== "canvas" || !activeDbId) {
+      setLiveStatus((prev) => (prev === "error" ? "error" : "idle"));
+      return;
+    }
+
+    const syncIfVisible = () => {
+      if (document.hidden) {
+        setLiveStatus("paused");
+        return;
+      }
+      void runLiveTick();
+    };
+
+    syncIfVisible();
+    const id = window.setInterval(syncIfVisible, liveIntervalSec * 1000);
+    const onVisibility = () => {
+      if (!document.hidden) syncIfVisible();
+      else setLiveStatus("paused");
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [activeDbId, activeView, latestSql, liveIntervalSec, runLiveTick]);
 
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -718,6 +1322,11 @@ export default function SenPieDashboard() {
 
       setMessages((prev) => [...prev, aiReply]);
       if (data.answer) setLatestSummary(data.answer);
+      if (typeof data.sql_executed === "string") {
+        setLatestSql(data.sql_executed);
+        lastRowsSigRef.current = "";
+        setLiveError(null);
+      }
 
       setTurnHistory((prev) =>
         [
@@ -731,8 +1340,17 @@ export default function SenPieDashboard() {
       );
 
       if (data.table || data.chart) {
-        if (data.chart) {
-          const incomingChart = data.chart as ChartConfig;
+        const incomingChart: ChartConfig | null =
+          (data.chart as ChartConfig) ??
+          (data.data_results?.length
+            ? buildFallbackChart(
+                data.data_results as Record<string, unknown>[],
+                data.table?.title ?? "Visualization",
+                vizMode === "auto" ? selectedChartType : vizMode
+              )
+            : null);
+
+        if (incomingChart) {
           setChartHistory((prev) => {
             const last = prev[prev.length - 1];
             const sameTitle = last?.chart.title === incomingChart.title;
@@ -743,9 +1361,9 @@ export default function SenPieDashboard() {
             return [...prev, { chart: incomingChart, summary: data.answer || undefined }];
           });
         }
-        setChartConfig((data.chart as ChartConfig) ?? null);
+        setChartConfig(incomingChart);
         setTableData((data.table as TableData) ?? null);
-        setCanvasTab(data.display === "chart" ? "charts" : "table");
+        setCanvasTab(incomingChart ? "charts" : "table");
       }
 
       const serverType = CHART_OPTIONS.find((o) => o.type === data.chart?.type)?.type;
@@ -766,82 +1384,154 @@ export default function SenPieDashboard() {
     }
   };
 
+  const activeSavedDb = dbLibrary.find((d) => d.id === activeDbId);
+  const hasDefaultEnvInLibrary = dbLibrary.some((d) => d.id === DEFAULT_ENV_ENTRY.id);
+
   return (
     <div className="flex h-screen w-full overflow-hidden bg-zinc-950 text-zinc-100 font-sans">
       {/* 1. LEFT SIDEBAR */}
-      <aside className="hidden md:flex w-64 flex-col border-r border-zinc-800/80 bg-zinc-900/40">
-        <div className="flex h-14 items-center gap-2.5 px-4 border-b border-zinc-800/80">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-sm shadow-indigo-500/20">
-            <Cpu className="h-4 w-4" />
+      <aside
+        className={`hidden md:flex flex-col border-zinc-800/80 bg-zinc-900/40 transition-[width] duration-200 ease-out overflow-hidden shrink-0 ${
+          sidebarOpen ? "w-64 border-r" : "w-0 border-r-0"
+        }`}
+      >
+        <div className="flex h-14 items-center justify-between px-4 border-b border-zinc-800/80 whitespace-nowrap">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-sm shadow-indigo-500/20">
+              <Cpu className="h-4 w-4" />
+            </div>
+            <span className="font-semibold text-sm tracking-tight text-zinc-100">
+              Sen<span className="text-indigo-400">Pie</span>
+            </span>
           </div>
-          <span className="font-semibold text-sm tracking-tight text-zinc-100">
-            Sen<span className="text-indigo-400">Pie</span>
-          </span>
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(false)}
+            title="Collapse sidebar"
+            aria-label="Collapse sidebar"
+            className="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 transition-colors"
+          >
+            <PanelLeftClose className="h-4 w-4" />
+          </button>
         </div>
 
-        <div className="flex-1 px-3 py-4 space-y-6">
+        <div className="flex-1 overflow-y-auto px-3 py-4 space-y-6">
           <div className="space-y-1">
-            <p className="px-2 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+            <p className="px-2 text-[11px] font-medium uppercase tracking-wider text-zinc-500 whitespace-nowrap">
               Workspace
             </p>
             <Button
               variant={activeView === "canvas" ? "secondary" : "ghost"}
               onClick={() => setActiveView("canvas")}
-              className={`w-full justify-start gap-2.5 ${
+              className={`w-full justify-start gap-2.5 whitespace-nowrap ${
                 activeView === "canvas"
                   ? "bg-zinc-800/70 text-zinc-100 hover:bg-zinc-800"
                   : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/40"
               }`}
             >
-              <LayoutDashboard className="h-4 w-4 text-indigo-400" />
+              <LayoutDashboard className="h-4 w-4 text-indigo-400 shrink-0" />
               Active Canvas
             </Button>
             <Button
               variant={activeView === "sources" ? "secondary" : "ghost"}
               onClick={() => {
+                setDraftLabel(activeSavedDb?.isDefaultEnv ? "" : activeSavedDb?.label ?? "");
                 setDraftDbUrl(connConfig.dbUrl);
                 setDraftGroqKey(connConfig.groqApiKey);
                 setSourceFeedback(null);
                 setActiveView("sources");
               }}
-              className={`w-full justify-start gap-2.5 ${
+              className={`w-full justify-start gap-2.5 whitespace-nowrap ${
                 activeView === "sources"
                   ? "bg-zinc-800/70 text-zinc-100 hover:bg-zinc-800"
                   : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/40"
               }`}
             >
-              <Database className="h-4 w-4 text-indigo-400" />
+              <Database className="h-4 w-4 text-indigo-400 shrink-0" />
               Data Sources
             </Button>
           </div>
 
           <Separator className="bg-zinc-800/80" />
 
-          <div className="space-y-2 px-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                Connected DB
+          <div className="space-y-2 px-1">
+            <div className="flex items-center justify-between gap-2 px-1">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500 whitespace-nowrap">
+                DB Library ({dbLibrary.length})
               </span>
               <Badge
                 variant="outline"
-                className="border-emerald-500/30 bg-emerald-500/10 text-emerald-400 text-[10px] px-1.5 py-0"
+                className={`text-[10px] px-1.5 py-0 shrink-0 ${
+                  dbInfo?.connected
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                    : "border-zinc-700 bg-zinc-900 text-zinc-400"
+                }`}
               >
                 {dbInfo ? (dbInfo.connected ? "Ready" : "Offline") : "Checking"}
               </Badge>
             </div>
-            <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-2.5 text-xs">
-              <p className="font-medium text-zinc-200 truncate">
-                {dbInfo?.connected ? dbInfo.name : "No database connected"}
-              </p>
-              <p className="text-zinc-500 mt-0.5 font-mono text-[11px]">
-                {dbInfo?.connected
-                  ? `${dbInfo.table_count} tables • ${formatCount(dbInfo.row_count)} rows`
-                  : dbInfo?.error ?? "Check DATABASE_URL in backend/.env"}
-              </p>
-              {(connConfig.dbUrl || connConfig.groqApiKey) && (
-                <p className="text-indigo-400 mt-1 text-[10px] font-mono">
-                  Custom session config active
-                </p>
+
+            <div className="space-y-1.5">
+              {dbLibrary.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-zinc-800 p-3 text-[11px] text-zinc-500 text-center">
+                  No databases in library. Add one in Data Sources.
+                </div>
+              ) : (
+                dbLibrary.map((entry) => {
+                  const isActive = entry.id === activeDbId;
+                  const tables =
+                    isActive && dbInfo?.connected ? dbInfo.table_count : entry.tableCount;
+                  const rows =
+                    isActive && dbInfo?.connected ? dbInfo.row_count : entry.rowCount;
+                  return (
+                    <div
+                      key={entry.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => void handleSelectDatabase(entry)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          void handleSelectDatabase(entry);
+                        }
+                      }}
+                      className={`group rounded-lg border p-2.5 text-xs transition-colors cursor-pointer ${
+                        isActive
+                          ? "border-indigo-500/60 bg-indigo-950/30"
+                          : "border-zinc-800 bg-zinc-900/60 hover:border-zinc-700 hover:bg-zinc-900"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="font-medium text-zinc-100 truncate">
+                          {entry.label}
+                        </span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {isActive && (
+                            <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[9px] font-mono text-indigo-300">
+                              {switchingDbId === entry.id ? "..." : "Active"}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => void handleDeleteDatabase(entry.id, e)}
+                            title={`Delete ${entry.label}`}
+                            aria-label={`Delete ${entry.label}`}
+                            className="rounded p-0.5 text-zinc-500 hover:bg-rose-500/20 hover:text-rose-300 transition-colors"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                      <p className="text-zinc-500 mt-0.5 font-mono text-[10px]">
+                        {typeof tables === "number" && typeof rows === "number"
+                          ? `${tables} tables • ${formatCount(rows)} rows`
+                          : entry.isDefaultEnv
+                          ? "backend/.env"
+                          : "Click to connect"}
+                      </p>
+                    </div>
+                  );
+                })
               )}
             </div>
           </div>
@@ -857,13 +1547,15 @@ export default function SenPieDashboard() {
               setChartConfig(null);
               setTableData(null);
               setLatestSummary("");
+              setLatestSql("");
               setCanvasTab("charts");
               setChartHistory([]);
               setDeckSlides([]);
+              resetLiveState();
             }}
-            className="w-full justify-start gap-2 border-zinc-800 bg-zinc-900/50 text-zinc-300 hover:bg-zinc-800 hover:text-white"
+            className="w-full justify-start gap-2 whitespace-nowrap border-zinc-800 bg-zinc-900/50 text-zinc-300 hover:bg-zinc-800 hover:text-white"
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="h-4 w-4 shrink-0" />
             New Analysis
           </Button>
         </div>
@@ -871,26 +1563,84 @@ export default function SenPieDashboard() {
 
       {/* 2. CENTER PANEL */}
       <main className="flex-1 flex flex-col min-w-0 bg-zinc-950 overflow-y-auto">
-        <header className="flex h-14 items-center justify-between border-b border-zinc-800/80 px-6">
-          <div className="flex items-center gap-3">
-            <h1 className="text-sm font-medium text-zinc-100">
-              {activeView === "sources" ? "Data Sources & API Keys" : "Analytics Overview"}
+        <header className="flex h-14 items-center justify-between gap-3 border-b border-zinc-800/80 px-4 lg:px-6 overflow-hidden shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0 shrink-0">
+            {!sidebarOpen && (
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(true)}
+                title="Expand sidebar"
+                aria-label="Expand sidebar"
+                className="hidden md:inline-flex rounded-md border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 transition-colors shrink-0"
+              >
+                <PanelLeftOpen className="h-4 w-4" />
+              </button>
+            )}
+            <h1 className="text-sm font-medium text-zinc-100 whitespace-nowrap">
+              {activeView === "sources" ? (
+                <>
+                  <span className="xl:hidden">Sources</span>
+                  <span className="hidden xl:inline">Data Sources &amp; API Keys</span>
+                </>
+              ) : (
+                <>
+                  <span className="xl:hidden">Analytics</span>
+                  <span className="hidden xl:inline">Analytics Overview</span>
+                </>
+              )}
             </h1>
             <Badge
               variant="secondary"
-              className="bg-zinc-900 text-zinc-400 border border-zinc-800 font-mono text-[11px]"
+              className="hidden lg:inline-flex bg-zinc-900 text-zinc-400 border border-zinc-800 font-mono text-[11px] shrink-0"
             >
               {dbInfo?.connected ? "Live" : "Offline"}
             </Badge>
           </div>
 
           {activeView === "canvas" ? (
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs shrink-0">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    liveStatus === "live"
+                      ? "bg-emerald-400 animate-pulse"
+                      : liveStatus === "syncing"
+                      ? "bg-indigo-400 animate-ping"
+                      : liveStatus === "error"
+                      ? "bg-rose-400"
+                      : liveStatus === "paused"
+                      ? "bg-amber-400"
+                      : "bg-zinc-600"
+                  }`}
+                />
+                <select
+                  value={liveIntervalSec}
+                  disabled={!latestSql.trim() || !activeDbId}
+                  onChange={(e) => {
+                    lastRowsSigRef.current = "";
+                    setLiveError(null);
+                    setLiveIntervalSec(Number(e.target.value) as LiveIntervalSec);
+                  }}
+                  aria-label="Live refresh interval"
+                  className="bg-transparent text-xs text-zinc-200 focus:outline-none disabled:opacity-40"
+                >
+                  <option value={0} className="bg-zinc-900">Live: Off</option>
+                  <option value={5} className="bg-zinc-900">Every 5s</option>
+                  <option value={15} className="bg-zinc-900">Every 15s</option>
+                  <option value={60} className="bg-zinc-900">Every 60s</option>
+                </select>
+                {lastSyncedAt && (
+                  <span className="font-mono text-[10px] text-zinc-500 hidden xl:inline">
+                    {lastSyncedAt}
+                  </span>
+                )}
+              </div>
+
               <button
                 type="button"
                 onClick={handleDownloadPng}
                 disabled={!chartConfig || canvasTab !== "charts"}
-                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:text-white disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:text-white disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0"
               >
                 <ImageIcon className="h-3.5 w-3.5" />
                 PNG
@@ -900,7 +1650,7 @@ export default function SenPieDashboard() {
                 <button
                   type="button"
                   onClick={togglePinCurrentSlide}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:border-indigo-500/50 hover:text-white transition-colors"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:border-indigo-500/50 hover:text-white transition-colors whitespace-nowrap shrink-0"
                 >
                   {isCurrentPinned ? "Pinned" : "Pin to Deck"}
                 </button>
@@ -915,27 +1665,37 @@ export default function SenPieDashboard() {
                     ? includedSlides.length === 0
                     : !chartConfig && !tableData)
                 }
-                className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/40 bg-indigo-600/20 px-2.5 py-1 text-xs font-medium text-indigo-200 hover:bg-indigo-600/30 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/40 bg-indigo-600/20 px-2.5 py-1 text-xs font-medium text-indigo-200 hover:bg-indigo-600/30 disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0"
               >
                 <Presentation className="h-3.5 w-3.5" />
-                {exportingPptx
-                  ? "Exporting..."
-                  : deckSlides.length > 0
-                  ? `Native PPTX (${includedSlides.length})`
-                  : "Native PPTX"}
+                {exportingPptx ? (
+                  "Exporting..."
+                ) : deckSlides.length > 0 ? (
+                  <>
+                    <span className="2xl:hidden">PPTX ({includedSlides.length})</span>
+                    <span className="hidden 2xl:inline">
+                      Native PPTX ({includedSlides.length})
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="2xl:hidden">PPTX</span>
+                    <span className="hidden 2xl:inline">Native PPTX</span>
+                  </>
+                )}
               </button>
 
               <Tabs
                 value={canvasTab}
                 onValueChange={(v) => setCanvasTab(v as CanvasTab)}
-                className="w-auto"
+                className="w-auto shrink-0"
               >
                 <TabsList className="bg-zinc-900 border border-zinc-800 h-8">
-                  <TabsTrigger value="charts" className="text-xs gap-1.5 h-6">
+                  <TabsTrigger value="charts" className="text-xs gap-1.5 h-6 whitespace-nowrap">
                     <TrendingUp className="h-3.5 w-3.5" />
                     Charts
                   </TabsTrigger>
-                  <TabsTrigger value="table" className="text-xs gap-1.5 h-6">
+                  <TabsTrigger value="table" className="text-xs gap-1.5 h-6 whitespace-nowrap">
                     <TableIcon className="h-3.5 w-3.5" />
                     Data Grid
                   </TabsTrigger>
@@ -947,7 +1707,7 @@ export default function SenPieDashboard() {
               variant="ghost"
               size="sm"
               onClick={() => setActiveView("canvas")}
-              className="text-xs text-zinc-400 hover:text-white"
+              className="text-xs text-zinc-400 hover:text-white whitespace-nowrap shrink-0"
             >
               Back to Canvas
             </Button>
@@ -956,78 +1716,186 @@ export default function SenPieDashboard() {
 
         <ScrollArea className="flex-1 p-6 [&_[data-radix-scroll-area-viewport]>div]:!block">
           {activeView === "sources" ? (
-            <div className="max-w-2xl mx-auto rounded-xl border border-zinc-800/90 bg-zinc-900/40 p-6 space-y-5">
-              <div>
-                <h2 className="text-base font-semibold text-zinc-100">
-                  Connect Custom PostgreSQL & Groq Key
-                </h2>
-                <p className="text-xs text-zinc-400 mt-1">
-                  Leave either field blank to fall back to{" "}
-                  <code className="text-zinc-300">backend/.env</code>.
-                </p>
+            <div className="max-w-3xl mx-auto space-y-6">
+              <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/40 p-6 space-y-5">
+                <div>
+                  <h2 className="text-base font-semibold text-zinc-100">
+                    Add Database to Library
+                  </h2>
+                  <p className="text-xs text-zinc-400 mt-1">
+                    Saved connections persist in your browser so you can toggle between them anytime. Leave the URL blank to use{" "}
+                    <code className="text-zinc-300">backend/.env</code>.
+                  </p>
+                </div>
+
+                <form onSubmit={handleSaveDataSources} className="space-y-4">
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-medium text-zinc-300">
+                      Display Name (optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={draftLabel}
+                      onChange={(e) => setDraftLabel(e.target.value)}
+                      placeholder="e.g. airbnb_db or live_db"
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:border-indigo-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-medium text-zinc-300">
+                      PostgreSQL Connection URL
+                    </label>
+                    <input
+                      type="text"
+                      value={draftDbUrl}
+                      onChange={(e) => setDraftDbUrl(e.target.value)}
+                      placeholder="postgresql://user:password@host:5432/database"
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:border-indigo-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-medium text-zinc-300">
+                      Groq API Key
+                    </label>
+                    <input
+                      type="password"
+                      value={draftGroqKey}
+                      onChange={(e) => setDraftGroqKey(e.target.value)}
+                      placeholder="gsk_..."
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:border-indigo-500 focus:outline-none"
+                    />
+                  </div>
+
+                  {sourceFeedback && (
+                    <div
+                      className={`rounded-lg border px-3 py-2 text-xs ${
+                        sourceFeedback.ok
+                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                          : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                      }`}
+                    >
+                      {sourceFeedback.message}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <Button
+                      type="submit"
+                      disabled={testingConn}
+                      className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs"
+                    >
+                      {testingConn ? "Testing & Saving..." : "Test & Add to Library"}
+                    </Button>
+                    {activeDbId && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={handleDisconnectActive}
+                        className="border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800 text-xs gap-1.5"
+                      >
+                        <Unplug className="h-3.5 w-3.5" />
+                        Disconnect Active
+                      </Button>
+                    )}
+                    {!hasDefaultEnvInLibrary && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => void handleRestoreDefaultEnv()}
+                        className="border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800 text-xs gap-1.5"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Restore .env Default
+                      </Button>
+                    )}
+                  </div>
+                </form>
               </div>
 
-              <form onSubmit={handleSaveDataSources} className="space-y-4">
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-zinc-300">
-                    PostgreSQL Connection URL
-                  </label>
-                  <input
-                    type="text"
-                    value={draftDbUrl}
-                    onChange={(e) => setDraftDbUrl(e.target.value)}
-                    placeholder="postgresql://user:password@host:5432/database"
-                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:border-indigo-500 focus:outline-none"
-                  />
+              <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/30 p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-zinc-100">
+                    Saved Databases ({dbLibrary.length})
+                  </h3>
+                  <span className="text-[11px] font-mono text-zinc-500">
+                    Click a card to switch active DB
+                  </span>
                 </div>
 
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-zinc-300">
-                    Groq API Key
-                  </label>
-                  <input
-                    type="password"
-                    value={draftGroqKey}
-                    onChange={(e) => setDraftGroqKey(e.target.value)}
-                    placeholder="gsk_..."
-                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:border-indigo-500 focus:outline-none"
-                  />
-                </div>
-
-                {sourceFeedback && (
-                  <div
-                    className={`rounded-lg border px-3 py-2 text-xs ${
-                      sourceFeedback.ok
-                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                        : "border-rose-500/30 bg-rose-500/10 text-rose-300"
-                    }`}
-                  >
-                    {sourceFeedback.message}
+                {dbLibrary.length === 0 ? (
+                  <p className="text-xs text-zinc-500 py-4 text-center">
+                    No saved databases. Add a PostgreSQL URL above or restore Default (.env).
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {dbLibrary.map((entry) => {
+                      const isActive = entry.id === activeDbId;
+                      return (
+                        <div
+                          key={entry.id}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => void handleSelectDatabase(entry)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              void handleSelectDatabase(entry);
+                            }
+                          }}
+                          className={`rounded-lg border p-3.5 text-xs transition-colors cursor-pointer ${
+                            isActive
+                              ? "border-indigo-500/60 bg-indigo-950/30"
+                              : "border-zinc-800 bg-zinc-950/70 hover:border-zinc-700"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-zinc-100 truncate">
+                              {entry.label}
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {isActive && (
+                                <Badge className="bg-indigo-600/30 text-indigo-200 border-indigo-500/40 text-[10px]">
+                                  Active
+                                </Badge>
+                              )}
+                              <button
+                                type="button"
+                                onClick={(e) => void handleDeleteDatabase(entry.id, e)}
+                                title={`Delete ${entry.label}`}
+                                aria-label={`Delete ${entry.label}`}
+                                className="rounded p-1 text-zinc-400 hover:bg-rose-500/20 hover:text-rose-300 transition-colors"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                          <p className="text-[11px] font-mono text-zinc-500 truncate mt-1.5">
+                            {entry.isDefaultEnv ? "backend/.env default" : entry.dbUrl}
+                          </p>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
-
-                <div className="flex items-center gap-3 pt-1">
-                  <Button
-                    type="submit"
-                    disabled={testingConn}
-                    className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs"
-                  >
-                    {testingConn ? "Connecting..." : "Test & Apply"}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={handleResetSources}
-                    className="border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800 text-xs gap-1.5"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    Reset to .env
-                  </Button>
-                </div>
-              </form>
+              </div>
             </div>
           ) : (
             <div className="max-w-5xl mx-auto space-y-6">
+              {liveError && (
+                <div className="flex items-center justify-between rounded-lg border border-rose-500/40 bg-rose-950/40 px-3.5 py-2 text-xs text-rose-200">
+                  <span>Live refresh paused/failed: {liveError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void runLiveTick()}
+                    className="ml-3 rounded border border-rose-400/40 px-2 py-0.5 text-[11px] hover:bg-rose-900/50"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 {shownKpis.map((kpi, i) => (
                   <div
@@ -1197,6 +2065,19 @@ export default function SenPieDashboard() {
                     </div>
                   )}
                 </div>
+
+                <SqlEditorPanel
+                  sql={latestSql}
+                  apiUrl={API_URL}
+                  dbUrl={connConfig.dbUrl}
+                  title={
+                    canvasTab === "table"
+                      ? tableData?.title ?? "Custom SQL Query"
+                      : chartConfig?.title ?? "Custom SQL Query"
+                  }
+                  visualization={vizMode === "auto" ? selectedChartType : vizMode}
+                  onResult={handleSqlRunResult}
+                />
               </div>
             </div>
           )}

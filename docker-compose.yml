@@ -6,6 +6,8 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-senpie}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-senpie}
       POSTGRES_DB: ${POSTGRES_DB:-senpie}
+    ports:
+      - "127.0.0.1:5433:5432"
     volumes:
       - senpie_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -54,6 +56,22 @@ services:
         condition: service_healthy
     security_opt:
       - no-new-privileges:true
+
+  ingester:
+    image: python:3.11-slim
+    profiles: ["live"]
+    working_dir: /app
+    volumes:
+      - ./live_ingester.py:/app/live_ingester.py:ro
+    environment:
+      LIVE_DATABASE_URL: postgresql://senpie:senpie@db:5432/live_db
+      INGEST_SOURCE: ${INGEST_SOURCE:-synthetic}
+    command: >
+      sh -c "pip install -q 'psycopg[binary]' requests && python live_ingester.py"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   senpie_pgdata:

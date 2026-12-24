@@ -1,4 +1,11 @@
-export type ChartType = "bar" | "line" | "pie" | "area" | "heatmap";
+export type ChartType =
+  | "bar"
+  | "line"
+  | "area"
+  | "pie"
+  | "donut"
+  | "dumbbell"
+  | "heatmap";
 
 export interface ChartConfig {
   id: string;

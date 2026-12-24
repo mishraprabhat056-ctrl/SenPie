@@ -25,7 +25,7 @@ PALETTE = ["#8b5cf6", "#10b981", "#f59e0b", "#06b6d4", "#f43f5e", "#6366f1"]
 SCHEMA_CACHE_TTL_SECONDS = 300
 SCHEMA_TEXT_MAX_CHARS = 4500
 
-app = FastAPI(title="SenPie Open-Source AI Analytics API", version="3.3.5")
+app = FastAPI(title="SenPie Open-Source AI Analytics API", version="3.4.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -61,6 +61,14 @@ class ChatRequest(BaseModel):
     history: List[HistoryTurn] = Field(default_factory=list)
 
 
+class SqlRunRequest(BaseModel):
+    sql: str
+    title: Optional[str] = "Custom SQL Query"
+    chart_type: str = "auto"
+    visualization: Optional[str] = None
+    db_url: Optional[str] = None
+
+
 class ResearchStep(BaseModel):
     step: str
     detail: str
@@ -77,6 +85,16 @@ class ChatResponse(BaseModel):
     table: Optional[Dict[str, Any]] = None  # rows for the Data Grid tab
     display: Optional[str] = None           # "chart" | "table" | "none"
     research_steps: Optional[List[ResearchStep]] = None
+
+
+class SqlRunResponse(BaseModel):
+    sql_executed: str
+    elapsed_ms: int
+    data_results: List[Dict[str, Any]]
+    chart_meta: Optional[Dict[str, Any]] = None
+    chart: Optional[Dict[str, Any]] = None
+    table: Dict[str, Any]
+    display: str
 
 
 # ---------------------------------------------------------- runtime helpers ----
@@ -238,25 +256,39 @@ def load_schema_for_target(
     return info
 
 
+_FORBIDDEN_SQL = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|COPY|VACUUM|ANALYZE|DO|CALL)\b",
+    re.IGNORECASE,
+)
+
+
+def validate_readonly_sql(sql: str) -> str:
+    cleaned = (sql or "").strip()
+    if not cleaned:
+        raise ValueError("SQL query cannot be empty.")
+    # Reject multi-statement queries (allow at most one trailing semicolon)
+    without_trailing = cleaned[:-1].strip() if cleaned.endswith(";") else cleaned
+    if ";" in without_trailing:
+        raise ValueError("Multiple SQL statements are not allowed.")
+    cleaned = without_trailing
+    if not re.match(r"^(SELECT|WITH)\b", cleaned, re.IGNORECASE):
+        raise ValueError("Only read-only SELECT or WITH queries are permitted.")
+    if _FORBIDDEN_SQL.search(cleaned):
+        raise ValueError("Destructive or DDL SQL keywords are not allowed.")
+    return cleaned
+
+
 def execute_readonly_on_target(
     target_engine: Any, is_custom: bool, sql: str
 ) -> Tuple[List[str], List[Dict[str, Any]], int]:
+    cleaned = validate_readonly_sql(sql)
     if not is_custom:
-        return run_readonly_query(sql)
-
-    cleaned = sql.strip().rstrip(";")
-    if not re.match(r"^(SELECT|WITH)\b", cleaned, re.IGNORECASE):
-        raise ValueError("Only read-only SELECT or WITH queries are permitted.")
-    forbidden = re.compile(
-        r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE)\b",
-        re.IGNORECASE,
-    )
-    if forbidden.search(cleaned):
-        raise ValueError("Destructive or DDL SQL keywords are not allowed.")
+        return run_readonly_query(cleaned)
 
     wrapped = f"SELECT * FROM ({cleaned}) AS _senpie_sub LIMIT {MAX_ROWS}"
     start = time.perf_counter()
     with target_engine.connect() as conn:
+        conn.execute(text("SET LOCAL statement_timeout = 8000"))
         result = conn.execute(text(wrapped))
         columns = list(result.keys())
         rows = [dict(r._mapping) for r in result.fetchall()]
@@ -287,12 +319,13 @@ def load_stats_for_target(target_engine: Any, is_custom: bool) -> Dict[str, Any]
 DATA_RULES = """- Write ONE read-only PostgreSQL SELECT (CTEs allowed). No semicolons, no DDL/DML.
 - Use only schema tables/columns and FOREIGN KEY JOIN PATHS. Include COUNT(*)/COUNT(id) when counts/bookings/reviews are asked.
 - Clean text currency/numbers before aggregating: NULLIF(REGEXP_REPLACE(col, '[^0-9.]', '', 'g'), '')::NUMERIC.
-- Cast before ROUND(x, 2): ROUND((expr)::numeric, 2). Cast category/id/date axis columns to text.
+- PostgreSQL has NO round(double precision, integer): ALWAYS cast float/percentile/stddev expressions to ::numeric before ROUND(..., 2), e.g. ROUND((PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x))::numeric, 2).
+- Cast category/id/date axis columns to text.
 - Do not invent filters. Use clear snake_case aliases (no generic value/metric/count1 or all/any filler).
 - Prefer human-readable label columns over numeric IDs for chart axes."""
 
 ADVANCED_SQL_PATTERNS = """- Use CTEs (clean/cast -> aggregate -> window/rank) for multi-part stats.
-- Window ops: AVG(...) OVER (), SUM(...) OVER () w/ NULLIF, RANK()/ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...), LAG(...), moving avg frame, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ...).
+- Window ops: AVG(...) OVER (), SUM(...) OVER () w/ NULLIF, RANK()/ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...), LAG(...), moving avg frame, (PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ...))::numeric.
 - Aggregate in a CTE before windowing; guard division with NULLIF(..., 0)."""
 
 
@@ -683,6 +716,68 @@ def build_table(
     }
 
 
+def _build_chart_and_table(
+    title: str,
+    description: str,
+    viz_mode: str,
+    plan_like: Dict[str, Any],
+    columns: List[str],
+    rows: List[Dict[str, Any]],
+) -> Tuple[str, Dict[str, Any], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    rounded_rows = [_round_row(r) for r in rows]
+    x_key = plan_like.get("x_key") if plan_like.get("x_key") in columns else columns[0]
+    id_cols = {c for c in columns if _is_id_like(c)}
+    if x_key in id_cols:
+        name_cols = [
+            c for c in columns
+            if c != x_key and c not in id_cols and not _is_numeric_col(rounded_rows, c)
+        ]
+        if name_cols:
+            x_key = name_cols[0]
+    numeric = [
+        c for c in columns
+        if c != x_key and c not in id_cols and _is_numeric_col(rounded_rows, c)
+    ]
+    value_keys = [k for k in (plan_like.get("value_keys") or []) if k in numeric] or numeric
+
+    decision = decide_display(plan_like, rounded_rows, x_key, value_keys, viz_mode)
+    raw_labels = plan_like.get("column_labels")
+    col_labels: Dict[str, str] = (
+        {
+            str(k): str(v).strip()[:24]
+            for k, v in raw_labels.items()
+            if isinstance(v, str) and v.strip()
+        }
+        if isinstance(raw_labels, dict)
+        else {}
+    )
+    table = build_table(title, columns, rounded_rows, len(rounded_rows) >= MAX_ROWS, col_labels)
+
+    chart: Optional[Dict[str, Any]] = None
+    chart_meta: Optional[Dict[str, Any]] = None
+    if decision["display"] == "chart":
+        keys = decision["value_keys"]
+        chart = {
+            "id": f"chart-{int(time.time() * 1000)}",
+            "title": title,
+            "description": description,
+            "type": decision["chart_type"],
+            "xAxisKey": x_key,
+            "dataKeys": [
+                {"key": k, "label": col_labels.get(k) or _label(k), "color": PALETTE[i % len(PALETTE)]}
+                for i, k in enumerate(keys)
+            ],
+            "data": decision["chart_rows"],
+        }
+        chart_meta = {
+            "title": title,
+            "xAxisKey": x_key,
+            "yAxisKey": keys[0],
+            "chartType": decision["chart_type"],
+        }
+    return decision["display"], table, chart, chart_meta
+
+
 def run_pipeline(req: ChatRequest) -> ChatResponse:
     groq_client = resolve_groq_client(req.groq_api_key)
     target_engine, is_custom = resolve_db_target(req.db_url)
@@ -774,65 +869,23 @@ def run_pipeline(req: ChatRequest) -> ChatResponse:
                 max_followups=2,
             )
 
-        x_key = plan.get("x_key") if plan.get("x_key") in columns else columns[0]
-        id_cols = {c for c in columns if _is_id_like(c)}
-        if x_key in id_cols:
-            name_cols = [
-                c for c in columns
-                if c != x_key and c not in id_cols and not _is_numeric_col(rows, c)
-            ]
-            if name_cols:
-                x_key = name_cols[0]
-        numeric = [
-            c for c in columns
-            if c != x_key and c not in id_cols and _is_numeric_col(rows, c)
-        ]
-        value_keys = [k for k in (plan.get("value_keys") or []) if k in numeric] or numeric
-
-        decision = decide_display(plan, rows, x_key, value_keys, viz_mode)
         title = plan.get("title") or f"Analysis: {req.query}"
-        raw_labels = plan.get("column_labels")
-        col_labels: Dict[str, str] = (
-            {
-                str(k): str(v).strip()[:24]
-                for k, v in raw_labels.items()
-                if isinstance(v, str) and v.strip()
-            }
-            if isinstance(raw_labels, dict)
-            else {}
+        display, table, chart, chart_meta = _build_chart_and_table(
+            title=title,
+            description=plan.get("description") or req.query,
+            viz_mode=viz_mode,
+            plan_like=plan,
+            columns=columns,
+            rows=rows,
         )
-        table = build_table(title, columns, rows, len(rows) >= MAX_ROWS, col_labels)
-
-        chart: Optional[Dict[str, Any]] = None
-        chart_meta: Optional[Dict[str, Any]] = None
-        if decision["display"] == "chart":
-            keys = decision["value_keys"]
-            chart = {
-                "id": f"chart-{int(time.time() * 1000)}",
-                "title": title,
-                "description": plan.get("description") or req.query,
-                "type": decision["chart_type"],
-                "xAxisKey": x_key,
-                "dataKeys": [
-                    {"key": k, "label": col_labels.get(k) or _label(k), "color": PALETTE[i % len(PALETTE)]}
-                    for i, k in enumerate(keys)
-                ],
-                "data": decision["chart_rows"],
-            }
-            chart_meta = {
-                "title": title,
-                "xAxisKey": x_key,
-                "yAxisKey": keys[0],
-                "chartType": decision["chart_type"],
-            }
 
         steps.append(
             ResearchStep(
                 step="Visualization Planner",
                 detail=(
-                    f"Chose a {decision['chart_type']} chart"
+                    f"Chose a {chart['type']} chart"
                     if chart
-                    else "Chose a table" if decision["display"] == "table" else "Answered in text"
+                    else "Chose a table" if display == "table" else "Answered in text"
                 ),
             )
         )
@@ -845,8 +898,6 @@ def run_pipeline(req: ChatRequest) -> ChatResponse:
             req.deep_research,
             extra_evidence=research_evidence,
         )
-        if decision["note"]:
-            answer += "\n\n" + decision["note"]
 
         return ChatResponse(
             answer=answer,
@@ -855,7 +906,7 @@ def run_pipeline(req: ChatRequest) -> ChatResponse:
             chart_meta=chart_meta,
             chart=chart,
             table=table,
-            display=decision["display"],
+            display=display,
             research_steps=steps if req.deep_research else None,
         )
     finally:
@@ -1060,6 +1111,49 @@ def schema(refresh: bool = False, db_url: Optional[str] = None):
     except Exception as exc:
         reason = str(getattr(exc, "orig", exc)).splitlines()[0]
         return {"tables": [], "table_count": 0, "error": reason}
+    finally:
+        if is_custom and target_engine is not None:
+            target_engine.dispose()
+
+
+@app.post("/api/sql/run", response_model=SqlRunResponse)
+def run_sql(req: SqlRunRequest):
+    target_engine, is_custom = resolve_db_target(req.db_url)
+    try:
+        if target_engine is None:
+            raise HTTPException(status_code=400, detail="DATABASE_URL is not configured.")
+        cleaned_sql = validate_readonly_sql(req.sql)
+        columns, rows, elapsed_ms = execute_readonly_on_target(
+            target_engine, is_custom, cleaned_sql
+        )
+        rounded_rows = [_round_row(r) for r in rows]
+        viz_mode = req.visualization or req.chart_type or "auto"
+        title = req.title or "Custom SQL Query"
+        display, table, chart, chart_meta = _build_chart_and_table(
+            title=title,
+            description="Executed via Live SQL Editor",
+            viz_mode=viz_mode,
+            plan_like={"display": "table" if viz_mode == "auto" else "chart"},
+            columns=columns,
+            rows=rounded_rows,
+        )
+        return SqlRunResponse(
+            sql_executed=cleaned_sql,
+            elapsed_ms=elapsed_ms,
+            data_results=rounded_rows,
+            chart_meta=chart_meta,
+            chart=chart,
+            table=table,
+            display=display,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("sql run failed")
+        reason = str(getattr(exc, "orig", exc)).splitlines()[0]
+        raise HTTPException(status_code=400, detail=reason)
     finally:
         if is_custom and target_engine is not None:
             target_engine.dispose()
