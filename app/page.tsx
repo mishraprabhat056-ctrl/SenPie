@@ -40,7 +40,9 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { DynamicVisualizer } from "@/components/charts/dynamic-visualizer";
+import { SenPieForecastChart } from "@/components/charts/SenPieForecastChart";
 import { ChartConfig, ChartType, ChatMessage } from "@/types/dashboard";
+import type { AttestedForecastResponse } from "@/types/senpieForecast";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 const VIVID_HEX = ["8B5CF6", "10B981", "F59E0B", "06B6D4", "F43F5E", "6366F1"];
@@ -84,6 +86,37 @@ type TurnHistoryItem = {
 };
 type LiveIntervalSec = 0 | 5 | 15 | 60;
 type LiveStatus = "idle" | "syncing" | "live" | "paused" | "error";
+
+type ForecastBoundaryState = { hasError: boolean; message: string };
+
+class ForecastErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  ForecastBoundaryState
+> {
+  state: ForecastBoundaryState = { hasError: false, message: "" };
+
+  static getDerivedStateFromError(error: Error): ForecastBoundaryState {
+    return {
+      hasError: true,
+      message: error?.message || "Forecast render failed",
+    };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error("SenPieForecastChart crashed:", error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 p-4 text-xs text-rose-200">
+          Forecast couldn&apos;t render: {this.state.message}
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 const formatCount = (n: number) =>
   n >= 1_000_000
@@ -532,6 +565,12 @@ export default function SenPieDashboard() {
   >([]);
   const [deckSlides, setDeckSlides] = useState<DeckSlide[]>([]);
 
+  // Attested Forecasting state
+  const [forecastData, setForecastData] = useState<AttestedForecastResponse | null>(null);
+  const [showForecast, setShowForecast] = useState(false);
+  const [loadingForecast, setLoadingForecast] = useState(false);
+  const [forecastError, setForecastError] = useState<string | null>(null);
+
   // Real-time widget polling state (LLM compiles once, SQL runs on interval)
   const [liveIntervalSec, setLiveIntervalSec] = useState<LiveIntervalSec>(0);
   const [liveStatus, setLiveStatus] = useState<LiveStatus>("idle");
@@ -548,6 +587,87 @@ export default function SenPieDashboard() {
     lastRowsSigRef.current = "";
     liveInFlightRef.current = false;
   }, []);
+
+  const handleGenerateForecast = useCallback(async () => {
+    if (!chartConfig || !chartConfig.data?.length || !chartConfig.dataKeys?.length) {
+      setForecastError("Run a query with at least one numeric series first.");
+      return;
+    }
+
+    const xKey = chartConfig.xAxisKey;
+    const yKey = chartConfig.dataKeys[0].key;
+    const periods: string[] = [];
+    const values: number[] = [];
+
+    for (const row of chartConfig.data) {
+      const p = row[xKey];
+      const v = Number(row[yKey]);
+      if (p !== undefined && p !== null && Number.isFinite(v)) {
+        periods.push(String(p));
+        values.push(v);
+      }
+    }
+
+    if (values.length < 4) {
+      setForecastError("At least 4 valid data points are required for forecasting.");
+      return;
+    }
+
+    setLoadingForecast(true);
+    setForecastError(null);
+
+    try {
+      const res = await fetch(`${API_URL}/api/senpie/forecast/attested`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          artifact: {
+            artifact_id: `art_ui_${Date.now().toString(36)}`,
+            created_at: new Date().toISOString(),
+            db_id: activeDbId || "default-env",
+            semantic_version: "adhoc",
+            semantic_sha256: "none",
+            dialect: "postgres",
+            sql_sha256: "client",
+            row_count: values.length,
+            result_sha256: "client",
+            missing_buckets: 0,
+            duplicate_grain_keys: 0,
+            max_null_rate: 0,
+            currencies: [],
+            late_arrival_window: null,
+            gate: {
+              tier: "cautious",
+              allow_forecast: true,
+              reasons: ["client_chart_series_preview"],
+            },
+          },
+          periods,
+          values,
+          grain: "month",
+          horizon: 3,
+          use_log1p: true,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.detail || `Forecast request failed (${res.status})`);
+      }
+
+      if (!data || typeof data !== "object" || typeof data.allow_forecast !== "boolean") {
+        throw new Error("Malformed forecast response from backend.");
+      }
+
+      const typed = data as AttestedForecastResponse;
+      setForecastData(typed);
+      setShowForecast(Boolean(typed.allow_forecast));
+    } catch (err) {
+      setForecastError(err instanceof Error ? err.message : "Failed to generate forecast.");
+    } finally {
+      setLoadingForecast(false);
+    }
+  }, [activeDbId, chartConfig]);
 
   // Hydrate saved DB library from localStorage once on mount (respecting explicit deletion of default-env)
   useEffect(() => {
@@ -749,6 +869,9 @@ export default function SenPieDashboard() {
     setDraftLabel(entry.isDefaultEnv ? "" : entry.label);
     setDraftDbUrl(entry.dbUrl);
     setDraftGroqKey(entry.groqApiKey);
+    setForecastData(null);
+    setShowForecast(false);
+    setForecastError(null);
     resetLiveState();
     await loadOverview(nextCfg, entry.id);
     setSwitchingDbId(null);
@@ -765,6 +888,9 @@ export default function SenPieDashboard() {
       error: "Disconnected",
     });
     setKpis([]);
+    setForecastData(null);
+    setShowForecast(false);
+    setForecastError(null);
     resetLiveState();
     setSourceFeedback({ ok: true, message: "Disconnected active database." });
   };
@@ -784,6 +910,9 @@ export default function SenPieDashboard() {
         setDraftLabel(fallback.isDefaultEnv ? "" : fallback.label);
         setDraftDbUrl(fallback.dbUrl);
         setDraftGroqKey(fallback.groqApiKey);
+        setForecastData(null);
+        setShowForecast(false);
+        setForecastError(null);
         resetLiveState();
         await loadOverview(nextCfg, fallback.id);
       } else {
@@ -1120,6 +1249,9 @@ export default function SenPieDashboard() {
     (payload: SqlRunPayload, options?: { recordHistory?: boolean; preserveTab?: boolean }) => {
       setLatestSql(payload.sql_executed);
       lastRowsSigRef.current = JSON.stringify(payload.data_results ?? []);
+      setForecastData(null);
+      setShowForecast(false);
+      setForecastError(null);
 
       const fallbackChart =
         !payload.chart && payload.data_results?.length
@@ -1327,6 +1459,10 @@ export default function SenPieDashboard() {
         lastRowsSigRef.current = "";
         setLiveError(null);
       }
+
+      setForecastData(null);
+      setShowForecast(false);
+      setForecastError(null);
 
       setTurnHistory((prev) =>
         [
@@ -1551,6 +1687,9 @@ export default function SenPieDashboard() {
               setCanvasTab("charts");
               setChartHistory([]);
               setDeckSlides([]);
+              setForecastData(null);
+              setShowForecast(false);
+              setForecastError(null);
               resetLiveState();
             }}
             className="w-full justify-start gap-2 whitespace-nowrap border-zinc-800 bg-zinc-900/50 text-zinc-300 hover:bg-zinc-800 hover:text-white"
@@ -1934,37 +2073,61 @@ export default function SenPieDashboard() {
                   </div>
 
                   {canvasTab === "charts" && (
-                    <div className="flex flex-wrap items-center rounded-lg border border-zinc-800 bg-zinc-950 p-1 gap-1 self-start max-w-full">
-                      {CHART_OPTIONS.map((option) => {
-                        const isActive = selectedChartType === option.type;
-                        return (
-                          <Tooltip key={option.type}>
-                            <TooltipTrigger asChild>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSelectedChartType(option.type);
-                                  setVizMode(option.type);
-                                }}
-                                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-all ${
-                                  isActive
-                                    ? "bg-indigo-600 text-white shadow-sm"
-                                    : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900"
-                                }`}
-                              >
-                                {option.icon}
-                                <span className="hidden lg:inline">{option.label}</span>
-                              </button>
-                            </TooltipTrigger>
-                            <TooltipContent side="bottom" className="text-xs">
-                              Switch to {option.label} View
-                            </TooltipContent>
-                          </Tooltip>
-                        );
-                      })}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center rounded-lg border border-zinc-800 bg-zinc-950 p-1 gap-1 self-start max-w-full">
+                        {CHART_OPTIONS.map((option) => {
+                          const isActive = selectedChartType === option.type;
+                          return (
+                            <Tooltip key={option.type}>
+                              <TooltipTrigger asChild>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedChartType(option.type);
+                                    setVizMode(option.type);
+                                  }}
+                                  className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-all ${
+                                    isActive
+                                      ? "bg-indigo-600 text-white shadow-sm"
+                                      : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900"
+                                  }`}
+                                >
+                                  {option.icon}
+                                  <span className="hidden lg:inline">{option.label}</span>
+                                </button>
+                              </TooltipTrigger>
+                              <TooltipContent side="bottom" className="text-xs">
+                                Switch to {option.label} View
+                              </TooltipContent>
+                            </Tooltip>
+                          );
+                        })}
+                      </div>
+
+                      {chartConfig && (
+                        <button
+                          type="button"
+                          onClick={() => void handleGenerateForecast()}
+                          disabled={loadingForecast}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 transition-colors"
+                        >
+                          <TrendingUp className="h-3.5 w-3.5" />
+                          {loadingForecast
+                            ? "Forecasting..."
+                            : forecastData
+                            ? "Refresh Forecast"
+                            : "Run Forecast"}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
+
+                {forecastError && (
+                  <div className="mt-4 rounded-lg border border-amber-500/40 bg-amber-950/30 px-3.5 py-2 text-xs text-amber-200">
+                    {forecastError}
+                  </div>
+                )}
 
                 {deckSlides.length > 0 && (
                   <div className="mt-4 rounded-lg border border-zinc-800/90 bg-zinc-950/70 p-3 space-y-2">
@@ -2046,14 +2209,25 @@ export default function SenPieDashboard() {
                   </div>
                 )}
 
-                <div ref={chartBoxRef} className="pt-6">
+                <div ref={chartBoxRef} className="pt-6 space-y-6">
                   {canvasTab === "table" && tableData ? (
                     <ResultTable data={tableData} />
                   ) : chartConfig ? (
-                    <DynamicVisualizer
-                      config={chartConfig}
-                      activeType={selectedChartType}
-                    />
+                    <>
+                      <DynamicVisualizer
+                        config={chartConfig}
+                        activeType={selectedChartType}
+                      />
+                      {forecastData && (
+                        <ForecastErrorBoundary>
+                          <SenPieForecastChart
+                            data={forecastData}
+                            showForecast={showForecast}
+                            onToggleForecast={setShowForecast}
+                          />
+                        </ForecastErrorBoundary>
+                      )}
+                    </>
                   ) : (
                     <div className="flex h-72 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-zinc-800 text-center">
                       <Sparkles className="h-5 w-5 text-indigo-400" />

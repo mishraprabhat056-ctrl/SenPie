@@ -5,6 +5,7 @@ import re
 import time
 from datetime import date, datetime, time as dtime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
@@ -12,6 +13,8 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
+_BACKEND_DIR = Path(__file__).resolve().parent
+load_dotenv(_BACKEND_DIR / ".env")
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -56,6 +59,8 @@ def _quote(name: str) -> str:
 
 def _sample_text(table: str) -> str:
     """Two example rows (truncated) so the LLM sees real value formats."""
+    if engine is None:
+        return ""
     try:
         with engine.connect() as conn:
             conn.execute(text("SET TRANSACTION READ ONLY"))
